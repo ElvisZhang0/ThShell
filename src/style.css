@@ -67,6 +67,15 @@
   --tabbar-h: 42px;
   --statusbar-h: 26px;
 
+  /* 分段控件统一配色：工具栏视图切换（SessionPane .seg）和会话标签栏（TabBar .tabs）
+     是两套长得一样的分段控件，要求选中/未选中背景完全一致 —— 共用同一组变量，
+     改一处两边同时生效，避免各写一套颜色 drift。 */
+  --seg-track-bg: var(--bg-base);
+  --seg-track-border: var(--border-soft);
+  --seg-btn-bg: transparent;
+  --seg-btn-active-bg: linear-gradient(135deg, #5eead4, #2dd4bf);
+  --seg-btn-active-fg: #062520;
+
   color-scheme: dark;
 
   /* Element Plus 覆盖 */

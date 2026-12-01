@@ -119,7 +119,7 @@ linux:
 deb:
   # deb 的 control 文件必须有 Maintainer，没有 email 会直接构建失败。
   # 这一行是占位，改成真实邮箱再发版。
-  maintainer: 张萌 <zhangmeng@example.com>
+  maintainer: 张萌 <13311250107@163.com>
   priority: optional
   # 这些是 Chromium 在裸 Ubuntu 容器里跑起来的底线依赖，写进 Depends
   # 用户 apt install 时自动装，省得报 "error while loading shared libraries: libnss3.so"
@@ -136,7 +136,7 @@ deb:
     - libasound2
 
 rpm:
-  maintainer: 张萌 <zhangmeng@example.com>
+  maintainer: 张萌 <13311250107@163.com>
   # CentOS/RHEL/Rocky/Alma/openSUSE/麒麟/统信 走这一份。
   # 注意 glibc 门槛见 README —— CentOS 7 装上也起不来。
   depends:

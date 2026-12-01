@@ -223,6 +223,18 @@ export async function dockerContainerLogs(
   return stdout || (since ? '' : '（没有输出）')
 }
 
+/**
+ * docker logs -f 长连接命令（配合 SshManager.execFollow 用）。
+ *
+ * ref 传容器【名】而不是 ID：容器被 recreate（compose up --force-recreate 等）后 ID 会变，
+ * 按名字重连自动命中新容器 —— 这正是「重启后日志跟丢」场景的解法。
+ * tail=0 用于断线重连：历史已经在屏幕上，只要接续新输出。
+ */
+export function dockerLogsFollowCommand(ref: string, tail = 300): string {
+  const n = Math.min(Math.max(Math.trunc(tail) || 0, 0), 5000)
+  return `docker logs -f --timestamps --tail ${n} ${sh(safeRef(ref))} 2>&1`
+}
+
 /** 详情：inspect 原文（JSON）+ 一次 stats 快照（CPU/内存/网络/磁盘） */
 export async function dockerContainerDetail(
   exec: ExecFn,

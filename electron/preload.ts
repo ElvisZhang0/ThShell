@@ -2,6 +2,8 @@ import { clipboard, contextBridge, ipcRenderer, type IpcRendererEvent } from 'el
 import type {
   AppConfig,
   ConfigResult,
+  DockerLogEvent,
+  DockerLogState,
   ExecResult,
   FileEntry,
   MetricSnapshot,
@@ -192,6 +194,11 @@ const api: ThShellApi = {
     ) => ipcRenderer.invoke('docker:container-action', sessionId, id, action, force),
     containerLogs: (sessionId: string, id: string, tail?: number, since?: string) =>
       ipcRenderer.invoke('docker:container-logs', sessionId, id, tail, since),
+    logsFollow: (sessionId: string, ref: string, tail: number) =>
+      ipcRenderer.invoke('docker:logs-follow', sessionId, ref, tail),
+    logsFollowStop: (streamId: string) => ipcRenderer.invoke('docker:logs-follow-stop', streamId),
+    onLogData: (cb) => subscribe<DockerLogEvent>('docker:logdata', cb),
+    onLogState: (cb) => subscribe<DockerLogState>('docker:logstate', cb),
     containerDetail: (sessionId: string, id: string) =>
       ipcRenderer.invoke('docker:container-detail', sessionId, id),
     images: (sessionId: string) => ipcRenderer.invoke('docker:images', sessionId),

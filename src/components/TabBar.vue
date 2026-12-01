@@ -137,22 +137,33 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/* 分段式标签栏：和工具栏视图切换（.seg）共用 --seg-* 变量 —— 轨道底色、
+   选中段青绿渐变、未选中透明底全部一致，两套分段控件看起来是同一套组件。
+   connecting/error 语义色优先于选中态圆点。 */
 .tabbar {
   height: var(--tabbar-h);
   flex: none;
   display: flex;
-  align-items: stretch;
+  align-items: center;
+  gap: 12px;
+  padding: 0 10px;
   background: var(--bg-panel);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-soft);
 }
 
 .tabs {
   display: flex;
-  align-items: stretch;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--seg-track-bg);
+  border: 1px solid var(--seg-track-border);
+  border-radius: 7px;
   overflow-x: auto;
   overflow-y: hidden;
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
+  max-width: 100%;
 }
 
 .tabs::-webkit-scrollbar {
@@ -163,54 +174,55 @@ onUnmounted(() => {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 0 10px 0 12px;
-  min-width: 120px;
+  gap: 6px;
+  height: 26px;
+  flex: none;
+  padding: 0 10px;
   max-width: 210px;
-  border-right: 1px solid var(--border-soft);
+  background: var(--seg-btn-bg);
+  border: none;
+  border-radius: 5px;
   cursor: pointer;
   color: var(--text-3);
   transition: background 0.12s, color 0.12s;
 }
 
 .tab:hover {
-  background: var(--bg-hover);
-  color: var(--text-2);
-}
-
-.tab.active {
-  background: var(--bg-base);
   color: var(--text-1);
 }
 
-.tab.active::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  height: 2px;
-  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+.tab.active {
+  background: var(--seg-btn-active-bg);
+  color: var(--seg-btn-active-fg);
+  font-weight: 600;
 }
 
 .status-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--dot-idle);
+  background: var(--text-3);
   flex: none;
 }
 
-.status-dot.connected {
+/* 选中态兜底：非连接状态（如 idle）的圆点在青绿底上用深色，免得糊成一片 */
+.tab.active .status-dot {
+  background: var(--seg-btn-active-fg);
+}
+
+/* connected 是连接状态语义，必须是绿点 —— 和上面那条同级、写在后面压过它。
+   不加描边：和其他状态圆点保持一致，青绿渐变底上直接靠颜色区分。 */
+.tab .status-dot.connected {
   background: var(--success);
 }
 
-.status-dot.connecting {
+/* 异常态压过选中态：连接中/失败必须一眼看见，不能被绿点盖住 */
+.tab .status-dot.connecting {
   background: var(--warning);
   animation: blink 1.1s infinite;
 }
 
-.status-dot.error {
+.tab .status-dot.error {
   background: var(--danger);
 }
 
@@ -225,11 +237,14 @@ onUnmounted(() => {
   flex: 1;
 }
 
+/* 关闭按钮默认隐藏，鼠标移到标签上（含选中/未选中）才显形。
+   用 opacity 而不是 display/v-if：元素始终在 DOM 里，冒烟和键盘焦点都不受影响。 */
 .close-btn {
   font-size: var(--icon-xs);
   padding: 2px;
   border-radius: 4px;
   opacity: 0;
+  transition: opacity 0.12s;
 }
 
 .close-btn:hover {
@@ -237,16 +252,15 @@ onUnmounted(() => {
   color: var(--danger);
 }
 
-.tab:hover .close-btn,
-.tab.active .close-btn {
+.tab:hover .close-btn {
   opacity: 1;
 }
 
 .tab-actions {
   display: flex;
   align-items: center;
-  padding: 0 12px;
-  border-left: 1px solid var(--border-soft);
+  margin-left: auto;
+  flex: none;
 }
 
 .hint {

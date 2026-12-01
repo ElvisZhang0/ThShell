@@ -10,15 +10,15 @@ import {
   Odometer,
   Refresh,
   Setting,
-  User,
+  Timer,
   WarningFilled
 } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import cronstrue from 'cronstrue/i18n'
 import type { Tab } from '../stores/app'
 import { cleanError } from '../stores/app'
 import { usePaneBusy } from '../utils/pane-busy'
 import type {
-  LoginSession,
   NetBackend,
   NetInterface,
   SystemInfo,
@@ -130,8 +130,16 @@ function sev(percent: number): string {
   return 'ok'
 }
 
-function sessionText(s: LoginSession): string {
-  return s.from ? `${s.since} · ${s.from}` : s.since
+/**
+ * cron 表达式翻译成中文。cronstrue 是 MIT 开源库，zh_CN locale；
+ * 特殊表达式（@reboot）和它认不出的写法（7 字段的自定义扩展）会 throw，退回空串显示原文。
+ */
+function cronDesc(schedule: string): string {
+  try {
+    return cronstrue.toString(schedule, { locale: 'zh_CN' })
+  } catch {
+    return ''
+  }
 }
 
 /**
@@ -577,15 +585,19 @@ async function doApplyNet(): Promise<void> {
             </div>
           </section>
 
-          <!-- 登录会话 -->
+          <!-- 定时任务：用户 crontab + /etc/crontab + /etc/cron.d 一次列全 -->
           <section class="block wide">
-            <h4><el-icon><User /></el-icon>登录会话<span class="badge">{{ info.sessions.length }}</span></h4>
-            <div v-for="(s, i) in info.sessions" :key="i" class="session">
-              <span class="s-user mono">{{ s.user }}</span>
-              <span class="s-tty mono">{{ s.tty }}</span>
-              <span class="s-time mono">{{ sessionText(s) }}</span>
+            <h4><el-icon><Timer /></el-icon>定时任务<span class="badge">{{ info.cronJobs.length }}</span></h4>
+            <div v-for="(j, i) in info.cronJobs" :key="i" class="cron-row">
+              <div class="cron-main">
+                <span class="chip cron-src" :class="{ user: j.source.startsWith('用户 ') }">{{ j.source }}</span>
+                <span v-if="j.runUser" class="chip">{{ j.runUser }}</span>
+                <span class="cron-expr mono">{{ j.schedule }}</span>
+                <span class="cron-desc">{{ cronDesc(j.schedule) }}</span>
+              </div>
+              <div class="cron-cmd mono">{{ j.command }}</div>
             </div>
-            <div v-if="!info.sessions.length" class="empty">当前没有交互登录</div>
+            <div v-if="!info.cronJobs.length" class="empty">没有定时任务</div>
             <p class="hint">
               <el-icon><Odometer /></el-icon>
               本页是一次性快照，按需点右上角「重新采集」；实时曲线请看「监控」页
@@ -851,6 +863,11 @@ async function doApplyNet(): Promise<void> {
 
 .c-mnt .mnt {
   color: var(--text-1);
+  /* 挂载点是一个没有空格的超长"单词"（/data/xxx.docker/containers/...），
+     默认规则下不断行，列宽被压缩时整段溢出、被右边固定宽度的列盖住。
+     anywhere：只在放不下时才按字符断行换行，短路径不受影响。 */
+  overflow-wrap: anywhere;
+  line-height: 1.45;
 }
 
 /* 设备名太长（/dev/mapper/ubuntu--vg-ubuntu--lv），缩到第二行并截断 */
@@ -1066,32 +1083,50 @@ async function doApplyNet(): Promise<void> {
 }
 
 /* ---------- 登录会话 ---------- */
-.session {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  padding: 4px 0;
+/* ---------- 定时任务 ---------- */
+.cron-row {
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--border-soft);
   font-size: 12px;
 }
 
-.s-user {
-  color: var(--text-1);
-  width: 64px;
-  flex: none;
+.cron-row:last-of-type {
+  border-bottom: none;
 }
 
-.s-tty {
+.cron-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* 来源太多样（/etc/cron.d/xxx、用户 root），chip 不限宽，长了就自己换行 */
+.cron-src.user {
   color: var(--accent);
-  width: 48px;
-  flex: none;
-  font-size: 11px;
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
-.s-time {
-  flex: 1;
-  min-width: 0;
+.cron-expr {
+  color: var(--text-1);
+  background: var(--bg-soft, rgba(127, 127, 127, 0.1));
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.cron-desc {
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+
+.cron-cmd {
+  margin-top: 3px;
+  padding-left: 2px;
   color: var(--text-3);
   font-size: 11px;
+  line-height: 1.5;
+  /* 命令里可能有超长路径/token，放不下按字符断行（同磁盘挂载点的坑） */
+  overflow-wrap: anywhere;
 }
 
 .empty {

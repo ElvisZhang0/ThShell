@@ -73,7 +73,8 @@ const LAYOUT = [
   'monitor',
   'sys',
   'procs',
-  'services'
+  'services',
+  'tunnel'
 ]
 const ALL = [...CORE, ...LAYOUT]
 

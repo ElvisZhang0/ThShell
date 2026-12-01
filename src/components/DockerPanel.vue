@@ -23,6 +23,8 @@ import type {
   DockerContainer,
   DockerContainerDetail,
   DockerImage,
+  DockerLogEvent,
+  DockerLogState,
   DockerNetwork,
   DockerOverview,
   DockerVolume
@@ -58,6 +60,8 @@ const keyword = ref('')
 const onlyRunning = ref(false)
 const autoRefresh = ref(true)
 let timer: number | undefined
+/** 日志流事件订阅的退订函数（onLogData / onLogState） */
+const unsubs: Array<() => void> = []
 
 const sessionId = () => props.tab.sessionId
 
@@ -148,11 +152,15 @@ onMounted(() => {
     void loadAll()
     startTimer()
   }
+  // 日志流事件：全局订阅一次，靠 streamId + logVisible 双重校验过滤晚到数据
+  unsubs.push(window.api.docker.onLogData(onLogData))
+  unsubs.push(window.api.docker.onLogState(onLogState))
 })
 
 onBeforeUnmount(() => {
   stopTimer()
-  stopLogTimer()
+  stopLogFollow()
+  unsubs.forEach((off) => off())
   window.removeEventListener('selectionchange', onSelectionChange)
   window.removeEventListener('keydown', onLogKeydown, true)
 })
@@ -298,17 +306,39 @@ const logText = computed(() => logLines.value.join('\n'))
 const logTarget = ref<DockerContainer | null>(null)
 const logTail = ref(300)
 const logLoading = ref(false)
-/** 实时跟随：每 1.5s 用 --since 增量补，效果等同 `docker logs -f` */
+/** 实时跟随：docker logs -f 长连接流，容器一吐日志立刻推过来（不是轮询快照） */
 const logLive = ref(true)
 /** 用户是否停在底部；向上翻看历史时不去抢滚动位置 */
 const logPinned = ref(true)
-/** 已渲染日志里最新的时间戳，下一轮从这儿往后拉 */
-const logSince = ref('')
-let logTimer: number | undefined
-let logBusy = false
 
-/** docker --timestamps 的前缀：2026-11-23T07:27:53.123456789Z（个别版本带 +08:00 偏移） */
-const TS_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))/
+/* ---- 流式日志的运行时状态（普通变量：不参与渲染，避免每块数据触发多余响应） ---- */
+let logStreamId = '' // 当前流的 id；换容器/关面板后旧流的晚到数据凭这个丢弃
+let logPending = '' // 行缓冲：数据块的最后一段可能是没换行的残行，等下一块拼
+let logReconnects = 0 // 自动重连次数（递增退避，超过上限停）
+let logReconnectTimer: number | undefined
+let logFrozenQueue: string[] = []
+let logThawTimer: number | undefined
+
+/**
+ * 兜底解冻：selectionchange 在「脚本清空选区 / 弹窗抢焦点」时会丢（冒烟里就踩到过），
+ * 真流式没有轮询兜底，队列会永远不 flush。冻结期间挂个周期检查器，直到选区真没了才解冻。
+ */
+function scheduleThawCheck() {
+  if (logThawTimer) return
+  logThawTimer = window.setInterval(() => {
+    // 面板关了、或已经不冻结了：收摊
+    if (!logVisible.value || !logFrozen.value) {
+      clearInterval(logThawTimer)
+      logThawTimer = undefined
+      return
+    }
+    if (!logSelectionActive()) {
+      clearInterval(logThawTimer)
+      logThawTimer = undefined
+      flushFrozenQueue()
+    }
+  }, 300)
+}
 
 function logSplit(raw: string): string[] {
   const text = raw.replace(/\n+$/, '')
@@ -352,19 +382,17 @@ function logSelectionActive(): boolean {
     (!!sel.focusNode && el.contains(sel.focusNode))
 }
 
-/** 选区还在时冻结实时刷新；一松开（点别处 / 复制完）立刻补上落下的日志 */
+/** 选区还在时冻结渲染（新行先进暂存队列）；一松开（点别处 / 复制完）立刻补上落下的日志 */
 const logFrozen = ref(false)
 
 function onSelectionChange() {
   if (!logVisible.value) return
   if (logSelectionActive()) {
     logFrozen.value = true
+    scheduleThawCheck()
     return
   }
-  if (logFrozen.value) {
-    logFrozen.value = false
-    if (logLive.value && !logBusy) void refreshLogs(true)
-  }
+  if (logFrozen.value) flushFrozenQueue()
 }
 
 async function copyText(text: string, tip: string) {
@@ -388,6 +416,26 @@ async function copyAllLogs() {
 function onLogKeydown(event: KeyboardEvent) {
   if (!logVisible.value) return
   if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return
+  // Ctrl+A 只圈日志区：浏览器默认全选作用于整个文档，会把侧边栏、标签栏的
+  // 界面文字一起选进来，Ctrl+C 连 UI 文案一起复制。输入框里不抢（另有含义）。
+  if (event.key.toLowerCase() === 'a') {
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+    ) {
+      return
+    }
+    const el = logEl()
+    if (!el) return
+    event.preventDefault()
+    const range = document.createRange()
+    range.selectNodeContents(el)
+    const sel = window.getSelection()
+    sel?.removeAllRanges()
+    sel?.addRange(range)
+    return
+  }
   if (event.key.toLowerCase() !== 'c') return
   if (!logSelectionActive()) return
   event.preventDefault()
@@ -395,123 +443,184 @@ function onLogKeydown(event: KeyboardEvent) {
   void copyText(text, `已复制 ${text.split('\n').length} 行日志`)
 }
 
-async function openLogs(c: DockerContainer) {
-  logTarget.value = c
-  logVisible.value = true
-  logLines.value = []
-  logSince.value = ''
-  logPinned.value = true
-  await refreshLogs()
-}
-
-/** 切行数：窗口变了，时间戳游标作废，整段重拉 */
-async function reloadLogs() {
-  logSince.value = ''
-  await refreshLogs()
-}
-
-/**
- * silent = 后台轮询：不闪刷新按钮的转圈，失败就悄悄停掉实时，避免每 1.5s 报一次错
- */
-async function refreshLogs(silent = false) {
+/** 开一条 docker logs -f 跟随流。tail：首开/手动刷新/换档位传 logTail；断线重连接续传 0 */
+async function startLogFollow(tail: number, append: boolean) {
   const sid = sessionId()
   const target = logTarget.value
-  if (!sid || !target) return
-  if (logBusy) return
-  logBusy = true
-  if (!silent) logLoading.value = true
-  const since = logSince.value
+  if (!sid || !target || !logVisible.value) return
+  stopLogFollow()
+  if (!append) {
+    logLines.value = []
+    logPending = ''
+  }
+  logLoading.value = true
   try {
-    const raw = await window.api.docker.containerLogs(sid, target.id, logTail.value, since)
-    // 请求在途时用户可能已经关掉或换了容器，晚到的回包直接丢弃
-    if (logTarget.value?.id !== target.id) return
-
-    const fresh = logSplit(raw)
-    if (!since) {
-      logLines.value = fresh
-    } else {
-      // --since 是闭区间，上一轮最后一行会再回来一次，按时间戳去重
-      // （纳秒精度，正常不会误杀同一刻的不同行）
-      logLines.value.push(...fresh.filter((l) => {
-        const m = TS_RE.exec(l)
-        return !m || m[1] > since
-      }))
-      // 弹窗开着几小时会攒到几万行，给个上限，超出丢最早的
-      if (logLines.value.length > 20000) logLines.value = logLines.value.slice(-20000)
+    const streamId = await window.api.docker.logsFollow(sid, target.name, tail)
+    // 请求在途时用户可能已经关掉或换了容器：晚到的流立即关掉，别让它往面板里灌数据
+    if (logTarget.value?.name !== target.name || !logVisible.value) {
+      void window.api.docker.logsFollowStop(streamId)
+      return
     }
-
-    // 游标只往前推，绝不回退
-    for (let i = fresh.length - 1; i >= 0; i--) {
-      const m = TS_RE.exec(fresh[i])
-      if (m && m[1] > logSince.value) {
-        logSince.value = m[1]
-        break
-      }
-    }
-
-    if (logPinned.value) {
-      await nextTick()
-      scrollLogToBottom()
-    }
+    logStreamId = streamId
+    logReconnects = 0
   } catch (err) {
-    const msg = `读取日志失败：${cleanError(err)}`
-    // 后台轮询偶发失败（通道被占、网络抖）别整屏清空，只追加一行提示；
-    // 首屏就失败才把错误当作正文摆出来
-    if (!silent || logLines.value.length === 0) logLines.value = [msg]
-    else logLines.value.push(`—— ${msg}，已暂停自动刷新 ——`)
-    stopLogTimer()
-    // 定时器停了就把开关也如实关掉，别让用户对着一个勾着却不刷的「实时」
-    logLive.value = false
+    logStreamId = ''
+    logLines.value = [`读取日志失败：${cleanError(err)}`]
   } finally {
-    logBusy = false
     logLoading.value = false
   }
 }
 
-function stopLogTimer() {
-  if (logTimer) {
-    window.clearInterval(logTimer)
-    logTimer = undefined
+/** 主动断流并取消重连计时（幂等） */
+function stopLogFollow() {
+  if (logReconnectTimer) {
+    clearTimeout(logReconnectTimer)
+    logReconnectTimer = undefined
+  }
+  if (logThawTimer) {
+    clearInterval(logThawTimer)
+    logThawTimer = undefined
+  }
+  if (logStreamId) {
+    void window.api.docker.logsFollowStop(logStreamId)
+    logStreamId = ''
   }
 }
 
-function syncLogTimer() {
-  stopLogTimer()
-  if (!logVisible.value || !logLive.value) return
-  logTimer = window.setInterval(() => {
-    // 上一轮还没回来（网络慢）就跳过，别堆请求把 SSH 通道堵死
-    if (logBusy) return
-    // 用户正在日志里拖选：冻结，一更新选区就没了
-    if (logSelectionActive()) {
-      logFrozen.value = true
-      return
-    }
-    void refreshLogs(true)
-  }, 1500)
+function pushLogLines(lines: string[]) {
+  if (!lines.length) return
+  logLines.value.push(...lines)
+  // 弹窗开着几小时会攒到几万行，给个上限，超出丢最早的
+  if (logLines.value.length > 20000) logLines.value = logLines.value.slice(-20000)
+  if (logPinned.value) void nextTick(scrollLogToBottom)
+}
+
+/** 一块原始数据 → 完整行。最后一段可能是残行，留在缓冲里等下一块拼 */
+function onLogData(p: DockerLogEvent) {
+  if (p.streamId !== logStreamId || !logVisible.value) return
+  logPending += p.data
+  const lines = logPending.split('\n')
+  logPending = lines.pop() ?? ''
+  appendLogLines(lines)
+}
+
+function appendLogLines(lines: string[]) {
+  if (!lines.length) return
+  // 用户正在拖选：先攒住，松手一次性补上，选区不会被重排冲掉
+  if (logSelectionActive()) {
+    logFrozen.value = true
+    logFrozenQueue.push(...lines)
+    scheduleThawCheck()
+    return
+  }
+  flushFrozenQueue()
+  pushLogLines(lines)
+}
+
+function flushFrozenQueue() {
+  if (!logFrozenQueue.length) return
+  logFrozen.value = false
+  const q = logFrozenQueue
+  logFrozenQueue = []
+  pushLogLines(q)
+}
+
+/**
+ * 流结束/报错：容器 restart 后 -f 会退出（容器没日志流了），recreate（换 ID）后旧 ID 没了。
+ * 靠容器名自动重连 —— docker logs 按名字查，重连命中的就是新容器。
+ * 重连 tail=0：历史已经在屏幕上，只接续新输出。
+ */
+function onLogState(p: DockerLogState) {
+  if (p.streamId !== logStreamId) return
+  logStreamId = ''
+  // 流结束时把残行 flush 进去（decoder 最后一截可能没有换行）
+  if (logPending) {
+    const rest = logPending
+    logPending = ''
+    appendLogLines([rest])
+  }
+  if (!logVisible.value || !logLive.value || !logTarget.value) return
+  logReconnects++
+  if (logReconnects > 5) {
+    logLines.value.push(
+      `—— 日志流已断开（${p.message || '容器停止或已删除'}），自动重连失败，请点「刷新」重试 ——`
+    )
+    logLive.value = false
+    return
+  }
+  if (logReconnects === 1) {
+    logLines.value.push('—— 日志流断开（容器重启或已删除），正在自动重连… ——')
+  }
+  // 递增退避：1.7s / 2.2s / 2.7s…，给容器重启留出拉起时间
+  logReconnectTimer = window.setTimeout(() => {
+    logReconnectTimer = undefined
+    void startLogFollow(0, true)
+  }, 1200 + logReconnects * 500)
+}
+
+/** 手动刷新 = 按当前档位重开流；静态模式（实时关）只拉一次快照 */
+async function refreshLogs() {
+  if (logLive.value) {
+    await startLogFollow(logTail.value, false)
+    return
+  }
+  const sid = sessionId()
+  const target = logTarget.value
+  if (!sid || !target) return
+  logLoading.value = true
+  try {
+    const raw = await window.api.docker.containerLogs(sid, target.name, logTail.value)
+    if (logTarget.value?.name !== target.name) return
+    logLines.value = logSplit(raw)
+  } catch (err) {
+    logLines.value = [`读取日志失败：${cleanError(err)}`]
+  } finally {
+    logLoading.value = false
+  }
+}
+
+/** 切行数档位：重开流取新的 --tail */
+async function reloadLogs() {
+  await startLogFollow(logTail.value, false)
+}
+
+async function openLogs(c: DockerContainer) {
+  logTarget.value = c
+  logVisible.value = true
+  logPinned.value = true
+  await startLogFollow(logTail.value, false)
 }
 
 function onLogClosed() {
-  stopLogTimer()
+  stopLogFollow()
   logLines.value = []
-  logSince.value = ''
-  logTarget.value = null
+  logPending = ''
+  logFrozenQueue = []
   logFrozen.value = false
+  logTarget.value = null
 }
 
-watch([logVisible, logLive], () => {
-  if (!logVisible.value) {
-    stopLogTimer()
+watch(logVisible, (visible) => {
+  if (!visible) {
+    stopLogFollow()
     window.removeEventListener('selectionchange', onSelectionChange)
     window.removeEventListener('keydown', onLogKeydown, true)
     return
   }
-  syncLogTimer()
-  // 选区变了要能立刻知道（松手 → 补上冻结期间落下的日志）
   window.addEventListener('selectionchange', onSelectionChange)
   // 捕获阶段：抢在其它全局快捷键之前把选区送进剪贴板
   window.addEventListener('keydown', onLogKeydown, true)
-  // 从后台回来时补一次，别让用户盯着一段旧的日志等 1.5s
-  if (logLive.value) void refreshLogs(true)
+})
+
+/* 实时开关：开 = 接续开流（屏上已有历史就 tail=0 只拿新输出）；关 = 停流，保留已显示内容 */
+watch(logLive, (live) => {
+  if (!logVisible.value) return
+  if (live) {
+    const hasHistory = logLines.value.length > 0
+    void startLogFollow(hasHistory ? 0 : logTail.value, hasHistory)
+  } else {
+    stopLogFollow()
+  }
 })
 
 /* ---------------- 详情 ---------------- */
@@ -1052,7 +1161,7 @@ function reload() {
           <i v-if="logLive" class="live-dot" :class="{ hold: logFrozen }" />
         </el-checkbox>
         <span class="log-hint">
-          {{ logFrozen ? '选中中 · 已暂停' : logLive ? '每 1.5s' : '已停止' }}
+          {{ logFrozen ? '选中中 · 已暂停' : logLive ? '跟随中' : '已停止' }}
         </span>
         <div class="grow" />
         <el-button size="small" :icon="DocumentCopy" @click="copyAllLogs">复制全部</el-button>
@@ -1823,7 +1932,9 @@ function reload() {
   word-break: break-all;
   /* body 上是 user-select: none（界面文字不希望被拖选），日志是唯一要能选中复制的正文 */
   user-select: text;
-  cursor: text;
+  /* 不能写 cursor: text：Chromium 会把容器的显式 cursor 连自己的滚动条一起应用，
+     滚动条悬停就变成 I 型光标。auto 在可选正文上本来就是 I 型，滚动条上是箭头。 */
+  cursor: auto;
 }
 
 .log-body::selection {

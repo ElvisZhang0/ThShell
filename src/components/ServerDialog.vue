@@ -4,7 +4,7 @@ import { ElMessage, ElMessageBox, type FormInstance, type FormRules } from 'elem
 import { FolderOpened, Key, Lock, Plus, Promotion } from '@element-plus/icons-vue'
 import { useAppStore, cleanError } from '../stores/app'
 import { plain } from '../utils/plain'
-import type { AuthType, ServerConfig } from '../../electron/types'
+import type { AuthType, Socks5Proxy, ServerConfig } from '../../electron/types'
 
 const props = defineProps<{
   modelValue: boolean
@@ -41,8 +41,34 @@ const form = reactive<ServerConfig>({
   groupId: 'default',
   color: '#2dd4bf',
   note: '',
+  via: '',
   createdAt: 0
 })
+
+/**
+ * SOCKS5 代理（形态 C）单独成块：配置里有 proxy 才算启用，表单里开关 + 四个字段，
+ * 提交时按开关拼装。跟跳板机（via）可叠加：代理 → 跳板机 → 目标。
+ */
+const proxyOn = ref(false)
+const proxyForm = reactive<Socks5Proxy>({ host: '', port: 1080, username: '', password: '' })
+
+/** 跳板机候选：除自己以外的所有托管服务器；成环在保存前不做深检查，连接时会报出来 */
+const hopOptions = computed(() => store.config.servers.filter((s) => s.id !== props.serverId))
+
+/** 按开关把代理拼装成 ServerConfig.proxy；空用户名/密码置 undefined，别拿空串去握手 */
+function buildProxy(): Socks5Proxy | undefined {
+  if (!proxyOn.value) return undefined
+  if (!proxyForm.host.trim()) {
+    // 抛出而不是直接弹消息：调用方的 catch 统一展示，文案保持人话
+    throw new Error('已启用 SOCKS5 代理，请填写代理地址')
+  }
+  return {
+    host: proxyForm.host.trim(),
+    port: Number(proxyForm.port) || 1080,
+    username: proxyForm.username || undefined,
+    password: proxyForm.password || undefined
+  }
+}
 
 const rules: FormRules = {
   name: [{ required: true, message: '给连接起个名字，方便识别', trigger: 'blur' }],
@@ -85,6 +111,9 @@ function resetForm() {
     keptPassword.value = s.password ?? ''
     keptPassphrase.value = s.passphrase ?? ''
     Object.assign(form, { ...s, password: '', passphrase: '' })
+    form.via = s.via ?? ''
+    proxyOn.value = !!s.proxy
+    Object.assign(proxyForm, s.proxy ?? { host: '', port: 1080, username: '', password: '' })
   } else {
     keptPassword.value = ''
     keptPassphrase.value = ''
@@ -101,8 +130,11 @@ function resetForm() {
       groupId: store.config.groups[0]?.id ?? 'default',
       color: '#2dd4bf',
       note: '',
+      via: '',
       createdAt: 0
     })
+    proxyOn.value = false
+    Object.assign(proxyForm, { host: '', port: 1080, username: '', password: '' })
   }
   formRef.value?.clearValidate()
 }
@@ -152,7 +184,9 @@ async function testConnection() {
       id: form.id || 'temp-test',
       // 密码框留空时用已保存的那个，否则"测试连接"会因为空密码而认证失败
       password: form.password || keptPassword.value,
-      passphrase: form.passphrase || keptPassphrase.value
+      passphrase: form.passphrase || keptPassphrase.value,
+      // 测试连接走和正式连接完全相同的链路（跳板机 + 代理），否则"测试通过"是假的
+      proxy: buildProxy()
     })
     const sessionId = await window.api.ssh.connect(payload, 80, 24)
     await window.api.ssh.disconnect(sessionId)
@@ -177,6 +211,8 @@ async function submit() {
     host: form.host.trim(),
     username: form.username.trim(),
     port: Number(form.port) || 22,
+    via: form.via || undefined,
+    proxy: buildProxy(),
     id: form.id || `srv-${Date.now()}`,
     createdAt: form.createdAt || Date.now()
   }
@@ -274,6 +310,45 @@ async function submit() {
         </el-form-item>
       </template>
 
+      <el-form-item label="经由跳板机">
+        <el-select
+          v-model="form.via"
+          clearable
+          filterable
+          placeholder="直连（不经过跳板机）"
+          style="width: 100%"
+        >
+          <el-option
+            v-for="s in hopOptions"
+            :key="s.id"
+            :label="`${s.name}（${s.username}@${s.host}:${s.port}）`"
+            :value="s.id"
+          />
+        </el-select>
+      </el-form-item>
+
+      <el-form-item label="代理">
+        <div class="proxy-box">
+          <el-checkbox v-model="proxyOn">走 SOCKS5 代理（零信任 / VPN 客户端的本地代理）</el-checkbox>
+          <div v-if="proxyOn" class="proxy-grid">
+            <el-input v-model="proxyForm.host" placeholder="代理地址，如 127.0.0.1" />
+            <el-input-number
+              v-model="proxyForm.port"
+              :min="1"
+              :max="65535"
+              controls-position="right"
+              style="width: 110px"
+            />
+            <el-input v-model="proxyForm.username" placeholder="用户名（可空）" />
+            <el-input v-model="proxyForm.password" type="password" show-password placeholder="密码（可空）" />
+          </div>
+          <p class="adv-hint">
+            跳板机和代理可叠加：先过代理进内网，再经跳板机连目标；
+            跳板机条目自己也可以再设置「经由」，连接时会整条链解析。
+          </p>
+        </div>
+      </el-form-item>
+
       <el-form-item label="标签色">
         <div class="colors">
           <span
@@ -338,6 +413,27 @@ async function submit() {
   display: flex;
   gap: 9px;
   align-items: center;
+}
+
+/* 跳板机 / 代理（高级连接选项） */
+.proxy-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.proxy-grid {
+  display: grid;
+  grid-template-columns: 1fr 110px;
+  gap: 6px;
+}
+
+.adv-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.5;
 }
 
 .swatch {

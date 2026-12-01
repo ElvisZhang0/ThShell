@@ -1,12 +1,16 @@
 import { Client, type ClientChannel, type SFTPWrapper } from 'ssh2'
+import { SocksClient } from 'socks'
+import type { Socket } from 'node:net'
 import { StringDecoder } from 'node:string_decoder'
 import { randomUUID } from 'node:crypto'
-import type { ExecResult, RemoteIdentity, ServerConfig, SessionState } from '../types'
+import type { ExecResult, RemoteIdentity, Socks5Proxy, ServerConfig, SessionState } from '../types'
 
 interface Session {
   id: string
   config: ServerConfig
   client: Client
+  /** 跳板机链上的中间连接（不含最终目标），会话结束时逆序关闭 */
+  hops: Client[]
   shell?: ClientChannel
   sftpPromise?: Promise<SFTPWrapper>
   /** `id -u; id -G` 的结果，只问一次 */
@@ -24,9 +28,22 @@ type StateHandler = (payload: SessionState) => void
  *
  * 一个 session = 一条 SSH 连接 + 一个交互式 shell + 一个 SFTP 通道。
  * 主进程持有所有连接，渲染进程只拿 sessionId，避免密码/密钥泄漏到页面里。
+ *
+ * 支持两种进入内网的方式，可叠加（代理 → 跳板机 → 目标）：
+ * - SOCKS5 代理（config.proxy）：连接先过代理再握手 SSH，适配本机起了
+ *   tun/本地代理的零信任客户端（EasyConnect、iOA 之类）；
+ * - 跳板机（config.via）：先 SSH 登上跳板机，再用 direct-tcpip 转发到目标的
+ *   22 端口做第二次 SSH 握手（等价 OpenSSH ProxyJump）。shell 和 SFTP 全部
+ *   跑在最里层连接上，上层的功能（文件管理、监控采集）无感知。
  */
 export class SshManager {
   private sessions = new Map<string, Session>()
+
+  /**
+   * 按 id 找跳板机配置。由 main.ts 注入（查 ConfigStore），冒烟里注入测试数据。
+   * 不注入时 config.via 会直接报"跳板机不存在"。
+   */
+  resolveVia: (id: string) => ServerConfig | undefined = () => undefined
 
   constructor(
     private onData: DataHandler,
@@ -41,18 +58,38 @@ export class SshManager {
     return this.sessions.get(sessionId)?.config
   }
 
-  async connect(config: ServerConfig, cols = 100, rows = 30): Promise<string> {
-    const sessionId = randomUUID()
-    const client = new Client()
-    this.onState({ sessionId, serverId: config.id, status: 'connecting' })
+  /**
+   * 解析跳板链。返回 [目标, ..., 最外层跳板]：连接时从数组末尾（最外层）往里建。
+   * 跳板机可以再经由跳板机（链式），但成环直接报错，深度限 4 层防止配置错误拖死进程。
+   * 注意语义：每台机器自己的 proxy 指"从外面连我这一跳时用的代理"，只有最外层生效 ——
+   * 内层的连接都从上一跳转发出来，物理上不经过外部网络。
+   */
+  private buildChain(config: ServerConfig): ServerConfig[] {
+    const chain: ServerConfig[] = [config]
+    const seen = new Set<string>([config.id])
+    let cur = config
+    while (cur.via) {
+      if (chain.length > 4) throw new Error('跳板链超过 4 层，多半是配置成环，请检查「经由跳板机」设置')
+      const hop = this.resolveVia(cur.via)
+      if (!hop) throw new Error('跳板机不存在或已被删除，请检查「经由跳板机」设置')
+      if (seen.has(hop.id)) throw new Error('跳板机配置成环（A 经由 B、B 又经由 A），请检查「经由跳板机」设置')
+      seen.add(hop.id)
+      chain.push(hop)
+      cur = hop
+    }
+    return chain
+  }
 
-    const connectOptions = {
-      host: config.host,
-      port: config.port || 22,
-      username: config.username,
-      password: config.authType === 'password' ? config.password : undefined,
-      privateKey: config.authType === 'key' ? config.privateKey : undefined,
-      passphrase: config.authType === 'key' ? config.passphrase : undefined,
+  /** 一跳的 ssh2 connect 配置。sock 存在时连接走 sock，host/port 留给错误信息 */
+  private baseOptions(node: ServerConfig, sock?: Socket) {
+    return {
+      sock,
+      host: sock ? undefined : node.host,
+      port: sock ? undefined : node.port || 22,
+      username: node.username,
+      password: node.authType === 'password' ? node.password : undefined,
+      privateKey: node.authType === 'key' ? node.privateKey : undefined,
+      passphrase: node.authType === 'key' ? node.passphrase : undefined,
       readyTimeout: 20000,
       keepaliveInterval: 15000,
       keepaliveCountMax: 4,
@@ -68,8 +105,38 @@ export class SshManager {
         ]
       }
     }
+  }
 
-    await new Promise<void>((resolve, reject) => {
+  /** SOCKS5 建连：握手完成后把裸 socket 交给 ssh2 做 SSH 握手 */
+  private socksConnect(destHost: string, destPort: number, proxy: Socks5Proxy): Promise<Socket> {
+    return SocksClient.createConnection({
+      proxy: {
+        host: proxy.host,
+        port: proxy.port || 1080,
+        type: 5,
+        userId: proxy.username,
+        password: proxy.password
+      },
+      command: 'connect',
+      destination: { host: destHost, port: destPort },
+      timeout: 20000
+    }).then((info) => info.socket).catch((err: Error) => {
+      throw new Error(`SOCKS5 代理连接失败：${err.message}`)
+    })
+  }
+
+  /** 在已有 SSH 连接上开 direct-tcpip 通道，作为下一跳的底层 socket */
+  private forwardOut(client: Client, host: string, port: number): Promise<Socket> {
+    return new Promise((resolve, reject) => {
+      client.forwardOut('127.0.0.1', 0, host, port, (err, stream) => {
+        if (err) return reject(new Error(`经跳板机建立通道失败：${err.message}`))
+        resolve(stream as unknown as Socket)
+      })
+    })
+  }
+
+  private awaitReady(client: Client, node: ServerConfig, sock?: Socket): Promise<void> {
+    return new Promise((resolve, reject) => {
       const onReady = () => {
         client.removeListener('error', onError)
         resolve()
@@ -81,25 +148,55 @@ export class SshManager {
       client.once('ready', onReady)
       client.once('error', onError)
       try {
-        client.connect(connectOptions)
+        client.connect(this.baseOptions(node, sock))
       } catch (err) {
         reject(err as Error)
       }
-    }).catch((err: Error) => {
-      client.end()
-      this.onState({
-        sessionId,
-        serverId: config.id,
-        status: 'error',
-        message: humanizeSshError(err)
-      })
-      throw new Error(humanizeSshError(err))
     })
+  }
+
+  async connect(config: ServerConfig, cols = 100, rows = 30): Promise<string> {
+    const sessionId = randomUUID()
+    this.onState({ sessionId, serverId: config.id, status: 'connecting' })
+
+    /** 链路 [目标, ..., 最外层]；chainClients 里全是已连上的，出错了要整条拆掉 */
+    let chain: ServerConfig[]
+    const chainClients: Client[] = []
+    try {
+      chain = this.buildChain(config)
+      let prev: Client | undefined
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const node = chain[i]
+        const client = new Client()
+        // 最外层：有代理走 SOCKS5，没有就直连；内层：全部从上一跳的 forwardOut 进去
+        const sock =
+          i === chain.length - 1 && node.proxy
+            ? await this.socksConnect(node.host, node.port || 22, node.proxy)
+            : prev
+              ? await this.forwardOut(prev, node.host, node.port || 22)
+              : undefined
+        await this.awaitReady(client, node, sock)
+        chainClients.push(client)
+        prev = client
+      }
+    } catch (err) {
+      for (const c of chainClients) {
+        try { c.end() } catch { /* 尽力关 */ }
+      }
+      const message = humanizeSshError(err as Error)
+      this.onState({ sessionId, serverId: config.id, status: 'error', message })
+      throw new Error(message)
+    }
+
+    // buildChain 成功则 chainClients 至少 1 个；最后一个连上的就是目标
+    const client = chainClients[chainClients.length - 1]
+    const hops = chainClients.slice(0, -1)
 
     const session: Session = {
       id: sessionId,
       config,
       client,
+      hops,
       decoder: new StringDecoder('utf8'),
       intentionalClose: false
     }
@@ -114,6 +211,9 @@ export class SshManager {
       })
     }).catch((err: Error) => {
       client.end()
+      for (const hop of hops) {
+        try { hop.end() } catch { /* 尽力关 */ }
+      }
       this.sessions.delete(sessionId)
       this.onState({
         sessionId,
@@ -139,6 +239,10 @@ export class SshManager {
     })
 
     client.on('close', () => {
+      // 目标断了，跳板上的通道也没有存在意义，整条链一起收
+      for (const hop of session.hops) {
+        try { hop.end() } catch { /* 尽力关 */ }
+      }
       this.sessions.delete(sessionId)
       this.onState({ sessionId, serverId: config.id, status: 'closed' })
     })
@@ -191,6 +295,73 @@ export class SshManager {
         })
       })
     })
+  }
+
+  /**
+   * 长连接 exec：跑一条不会自己退出的命令（docker logs -f / tail -f），持续把输出推给调用方。
+   *
+   * 与 exec() 的一次性聚合不同 —— 那种要等命令退出才 resolve，对 `-f` 这类常驻命令等于死等。
+   * 这里数据一块一块推（StringDecoder 防 UTF-8 多字节被 TCP 分片切断）。
+   * 返回 stop()：主动断流。渲染层关面板/换容器时必须调，否则这条通道一直占着 MaxSessions。
+   */
+  execFollow(
+    sessionId: string,
+    command: string,
+    onData: (text: string) => void,
+    onEnd: (info: { code: number; error?: string }) => void
+  ): { stop: () => void } {
+    const session = this.sessions.get(sessionId)
+    if (!session) {
+      onEnd({ code: -1, error: '会话已断开' })
+      return { stop: () => {} }
+    }
+    let closed = false
+    let streamRef: { close(): void } | undefined
+    session.client.exec(command, (err, stream) => {
+      if (err) {
+        closed = true
+        onEnd({ code: -1, error: err.message })
+        return
+      }
+      streamRef = stream
+      const decoder = new StringDecoder('utf8')
+      let code = 0
+      stream.on('data', (chunk: Buffer) => {
+        if (closed) return
+        const text = decoder.write(chunk)
+        if (text) onData(text)
+      })
+      // docker logs 的报错走 stderr，也推给前端展示（比如容器被删后 -f 报 No such container）
+      stream.stderr?.on('data', (chunk: Buffer) => {
+        if (closed) return
+        const text = decoder.write(chunk)
+        if (text) onData(text)
+      })
+      stream.on('exit', (exitCode: number) => {
+        code = exitCode ?? 0
+      })
+      const finish = (error?: string) => {
+        if (closed) return
+        closed = true
+        // 流结束时要 flush decoder：残行可能停在多字节字符中间
+        const tail = decoder.end()
+        if (tail) onData(tail)
+        onEnd({ code, error })
+      }
+      stream.on('close', () => finish())
+      stream.on('error', (e: Error) => finish(e.message))
+    })
+    return {
+      stop: () => {
+        if (closed) return
+        closed = true
+        try {
+          streamRef?.close()
+        } catch {
+          /* 通道已断 */
+        }
+      }
+    }
   }
 
   /**
@@ -255,6 +426,10 @@ export class SshManager {
       session.client.end()
     } catch {
       /* 已断开 */
+    }
+    // 跳板机链从最外层往里收，逆序关干净；不关的话堡垒机上会留下僵尸会话
+    for (const hop of [...session.hops].reverse()) {
+      try { hop.end() } catch { /* 已断开 */ }
     }
     this.sessions.delete(sessionId)
   }

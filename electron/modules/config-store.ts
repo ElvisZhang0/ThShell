@@ -100,6 +100,11 @@ export class ConfigStore {
     return config
   }
 
+  /** 按 id 找服务器（凭据已解密），跳板机解析用；找不到返回 undefined */
+  getServer(id: string): ServerConfig | undefined {
+    return this.load().servers.find((s) => s.id === id)
+  }
+
   save(config: AppConfig): void {
     const toDisk: AppConfig = {
       groups: config.groups,
@@ -128,7 +133,9 @@ export class ConfigStore {
         ...s,
         password: undefined,
         privateKey: undefined,
-        passphrase: undefined
+        passphrase: undefined,
+        // 代理密码同样属于凭据：导出的共享 JSON 里不能带，否则团队分享配置等于泄露
+        proxy: s.proxy ? { ...s.proxy, password: undefined } : undefined
       }))
     }
   }

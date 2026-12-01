@@ -12,6 +12,7 @@ import {
 import type { MenuItemConstructorOptions } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import { ConfigStore } from './modules/config-store'
 import { SshManager } from './modules/ssh-manager'
@@ -42,6 +43,7 @@ import {
   dockerRemoveImage,
   dockerRemoveNetwork,
   dockerRemoveVolume,
+  dockerLogsFollowCommand,
   dockerVolumes,
   probeDocker
 } from './modules/docker'
@@ -117,6 +119,21 @@ let lastSessionId = ''
 /** 最近弹出的右键菜单：冒烟核对弹了哪些项，也用来强行关掉 */
 let lastContextMenu: Menu | null = null
 
+/**
+ * docker logs -f 长连接日志流登记表（streamId → 通道）。
+ * 放在模块顶层：ssh:disconnect 清理、Docker IPC 注册、docker 冒烟断言三处都要访问。
+ */
+const dockerLogStreams = new Map<string, { sessionId: string; stop: () => void }>()
+/** SSH 会话断开时把它的日志流一并清掉（通道挂在 client 上，client 死了流也死了，但 Map 里会留尸体） */
+function clearDockerLogStreams(sessionId: string): void {
+  for (const [streamId, s] of dockerLogStreams) {
+    if (s.sessionId === sessionId) {
+      s.stop()
+      dockerLogStreams.delete(streamId)
+    }
+  }
+}
+
 /** preload 事件统一从这里出，窗口销毁后 send 会抛，用 safeSend 兜一层 */
 function safeSend(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -128,6 +145,8 @@ const ssh = new SshManager(
   (payload) => safeSend('ssh:data', payload),
   (payload) => safeSend('ssh:state', payload)
 )
+// 跳板机按 id 从托管配置里找；渲染层只传"经由哪台"，主进程自己取凭据
+ssh.resolveVia = (id) => store.getServer(id)
 
 /**
  * 本地终端（本机 shell）。
@@ -396,6 +415,312 @@ function createWindow(): void {
       }
 
       /**
+       * tunnel 模式：验证形态 A（跳板机二段跳）和形态 C（SOCKS5 代理）两条进内网的路。
+       * 进程内起真 ssh2 Server 当跳板机和目标（transfer-e2e 同款套路），再起一个
+       * 最小 SOCKS5 服务端；SshManager 真连它们 —— 协议栈全是真的，只是端口在本机，
+       * 不需要真实凭据，也碰不到任何生产机。
+       */
+      if (mode === 'tunnel') {
+        const net = await import('node:net')
+        const { generateKeyPairSync } = await import('node:crypto')
+        const ssh2mod = (await import('ssh2')) as any
+        const SshServer = ssh2mod.Server ?? ssh2mod.default?.Server
+
+        type Stats = { auth: number; forwards: number; shells: number; execs: string[] }
+        const servers: { server: any; stats: Stats }[] = []
+
+        /** 起一台迷你 SSH 服务器：只认任意密码，shell 回特征串，exec 回 "标签:命令" */
+        const makeSshServer = (label: string) => {
+          const { privateKey } = generateKeyPairSync('rsa', {
+            modulusLength: 2048,
+            publicKeyEncoding: { type: 'spki', format: 'pem' },
+            privateKeyEncoding: { type: 'pkcs1', format: 'pem' }
+          })
+          const stats: Stats = { auth: 0, forwards: 0, shells: 0, execs: [] }
+          const server = new SshServer({ hostKeys: [privateKey] }, (conn: any) => {
+            conn.on('authentication', (ctx: any) => {
+              stats.auth += 1
+              ctx.accept()
+            })
+            conn.on('ready', () => {
+              conn.on('session', (accept: any) => {
+                const session = accept()
+                // SshManager 的 shell() 会申请 PTY（xterm-256color），mini 服务端必须显式受理
+                session.on('pty', (acceptPty: any) => acceptPty())
+                session.on('shell', (acceptShell: any) => {
+                  stats.shells += 1
+                  const sh = acceptShell()
+                  sh.write(`[${label}-shell-ready]\r\n`)
+                  sh.on('data', () => { /* 吃掉终端输入，防止 EPIPE */ })
+                })
+                session.on('exec', (acceptExec: any, _reject: any, info: any) => {
+                  stats.execs.push(info.command)
+                  const ex = acceptExec()
+                  ex.stdout.write(`${label}:${info.command}\n`)
+                  ex.exit(0)
+                  ex.close()
+                })
+              })
+              // direct-tcpip：跳板机把通道真的接到信息里指定的目标端口（等价 ssh -W）
+              conn.on('tcpip', (accept: any, _reject: any, info: any) => {
+                stats.forwards += 1
+                const stream = accept()
+                const upstream = net.connect(info.destPort, info.destIP || '127.0.0.1')
+                stream.pipe(upstream)
+                upstream.pipe(stream)
+                upstream.on('error', () => stream.close())
+                stream.on('error', () => upstream.destroy())
+              })
+            })
+          })
+          return new Promise<{ server: any; stats: Stats; port: number }>((resolve) => {
+            server.listen(0, '127.0.0.1', () => {
+              const port = (server.address() as net.AddressInfo).port
+              servers.push({ server, stats })
+              resolve({ server, stats, port })
+            })
+          })
+        }
+
+        /**
+         * 最小 SOCKS5 服务端：只实现 CONNECT + 无认证/用户名密码认证。
+         * 状态机按客户端实际发包顺序推进（greeting → user/pass → request），
+         * 收到 request 后真连目标并回 05 00 00 01 ...，之后两端 pipe。
+         */
+        const makeSocksServer = (user: string, pass: string) => {
+          const stats = { connections: 0, authOk: 0, forwarded: 0 }
+          const server = net.createServer((sock) => {
+            stats.connections += 1
+            let buf = Buffer.alloc(0)
+            let step = 0
+            let upstream: net.Socket | null = null
+            const reply = (b: number[]) => { try { sock.write(Buffer.from(b)) } catch { /* 已断 */ } }
+            const consume = () => {
+              for (;;) {
+                if (step === 0) {
+                  if (buf.length < 2) return
+                  const n = buf[1]
+                  if (buf.length < 2 + n) return
+                  const methods = buf.subarray(2, 2 + n)
+                  buf = buf.subarray(2 + n)
+                  if (methods.includes(0x02)) { reply([5, 2]); step = 1 }
+                  else if (methods.includes(0x00)) { reply([5, 0]); step = 2 }
+                  else { sock.destroy(); return }
+                } else if (step === 1) {
+                  if (buf.length < 2) return
+                  const ulen = buf[1]
+                  if (buf.length < 3 + ulen) return
+                  const plen = buf[2 + ulen]
+                  if (buf.length < 3 + ulen + plen) return
+                  const name = buf.subarray(2, 2 + ulen).toString()
+                  const pwd = buf.subarray(3 + ulen, 3 + ulen + plen).toString()
+                  buf = buf.subarray(3 + ulen + plen)
+                  if (name === user && pwd === pass) { reply([1, 0]); stats.authOk += 1; step = 2 }
+                  else { sock.destroy(); return }
+                } else {
+                  if (buf.length < 4) return
+                  const atyp = buf[3]
+                  let host = ''
+                  let addrLen = 0
+                  if (atyp === 1) addrLen = 4
+                  else if (atyp === 3) { if (buf.length < 5) return; addrLen = 1 + buf[4] }
+                  else if (atyp === 4) addrLen = 16
+                  else { sock.destroy(); return }
+                  if (buf.length < 4 + addrLen + 2) return
+                  const addr = buf.subarray(4, 4 + addrLen)
+                  host = atyp === 3
+                    ? addr.subarray(1).toString()
+                    : atyp === 1
+                      ? [...addr].join('.')
+                      : [...addr].join(':')
+                  const destPort = buf.readUInt16BE(4 + addrLen)
+                  buf = buf.subarray(4 + addrLen + 2)
+                  stats.forwarded += 1
+                  upstream = net.connect(destPort, host, () => {
+                    reply([5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                  })
+                  upstream.on('error', () => sock.destroy())
+                  sock.pipe(upstream)
+                  upstream.pipe(sock)
+                }
+              }
+            }
+            sock.on('data', (chunk: Buffer) => {
+              if (upstream) return
+              buf = Buffer.concat([buf, chunk])
+              consume()
+            })
+            sock.on('error', () => { /* 对端断开不算错误 */ })
+          })
+          return new Promise<{ server: net.Server; stats: typeof stats; port: number }>((resolve) => {
+            server.listen(0, '127.0.0.1', () => {
+              resolve({
+                server,
+                stats,
+                port: (server.address() as net.AddressInfo).port
+              })
+            })
+          })
+        }
+
+        // 起服务：A 是跳板机，B 是目标，S 是零信任客户端常见的本地代理
+        const jump = await makeSshServer('jump')
+        const target = await makeSshServer('target')
+        const socks = await makeSocksServer('u001', 'p001')
+
+        const { SshManager } = await import('./modules/ssh-manager')
+        const recv = new Map<string, string>()
+        const mgr = new SshManager(
+          (p) => recv.set(p.sessionId, (recv.get(p.sessionId) ?? '') + p.data),
+          () => { /* 状态事件不影响断言 */ }
+        )
+        const serversById = new Map<string, ServerConfig>([
+          ['jump', {
+            id: 'jump', name: '跳板', host: '127.0.0.1', port: jump.port,
+            username: 'u', authType: 'password', password: 'x', groupId: 'g', createdAt: 0
+          }],
+          ['target', {
+            id: 'target', name: '目标', host: '127.0.0.1', port: target.port,
+            username: 'u', authType: 'password', password: 'x', groupId: 'g', createdAt: 0
+          }]
+        ])
+        mgr.resolveVia = (id) => serversById.get(id)
+
+        const base = serversById.get('target')!
+        const proxyCfg = {
+          host: '127.0.0.1',
+          port: socks.port,
+          username: 'u001',
+          password: 'p001'
+        }
+        const waitText = async (sid: string, text: string) => {
+          for (let i = 0; i < 100; i += 1) {
+            if ((recv.get(sid) ?? '').includes(text)) return true
+            await wait(100)
+          }
+          return false
+        }
+        const expectError = async (cfg: ServerConfig, keyword: string) => {
+          try {
+            await mgr.connect(cfg)
+            return false
+          } catch (err) {
+            return String((err as Error)?.message ?? err).includes(keyword)
+          }
+        }
+
+        const checks: [string, boolean, string][] = []
+        try {
+          // 1. 直连基线：链路本身没问题
+          const sid0 = await mgr.connect(base)
+          const ok0 = await waitText(sid0, '[target-shell-ready]')
+          const exec0 = await mgr.exec(sid0, 'whoami')
+          checks.push(['直连基线：shell 和 exec 可用', ok0 && exec0.stdout.trim() === 'target:whoami', exec0.stdout.trim()])
+          mgr.disconnect(sid0)
+
+          // 2. 形态 A：经由跳板机二段跳
+          const sid1 = await mgr.connect({ ...base, via: 'jump' })
+          const ok1 = await waitText(sid1, '[target-shell-ready]')
+          const exec1 = await mgr.exec(sid1, 'hostname')
+          checks.push([
+            '形态 A：经跳板机连到目标（shell/exec）',
+            ok1 && exec1.stdout.trim() === 'target:hostname',
+            exec1.stdout.trim()
+          ])
+          checks.push([
+            '形态 A：流量确实走了跳板机的 direct-tcpip',
+            jump.stats.forwards > 0 && jump.stats.auth > 0,
+            `跳转 ${jump.stats.forwards} 次，跳板认证 ${jump.stats.auth} 次`
+          ])
+          mgr.disconnect(sid1)
+
+          // 3. 形态 C：SOCKS5 代理（带用户名密码）
+          const sid2 = await mgr.connect({ ...base, proxy: proxyCfg })
+          const ok2 = await waitText(sid2, '[target-shell-ready]')
+          const exec2 = await mgr.exec(sid2, 'id')
+          checks.push([
+            '形态 C：经 SOCKS5 代理连到目标',
+            ok2 && exec2.stdout.trim() === 'target:id',
+            exec2.stdout.trim()
+          ])
+          checks.push([
+            '形态 C：代理握手和转发都发生',
+            socks.stats.authOk > 0 && socks.stats.forwarded > 0,
+            `认证 ${socks.stats.authOk} 次，转发 ${socks.stats.forwarded} 次`
+          ])
+          mgr.disconnect(sid2)
+
+          // 4. 叠加：代理 → 跳板机 → 目标（代理挂在最外层跳板机上）
+          serversById.set('jump', { ...serversById.get('jump')!, proxy: proxyCfg })
+          const before = socks.stats.connections
+          const sid3 = await mgr.connect({ ...base, via: 'jump' })
+          const ok3 = await waitText(sid3, '[target-shell-ready]')
+          const exec3 = await mgr.exec(sid3, 'date')
+          checks.push([
+            '叠加：代理 → 跳板机 → 目标',
+            ok3 && exec3.stdout.trim() === 'target:date' && socks.stats.connections === before + 1,
+            `${exec3.stdout.trim()}，代理连接数 ${socks.stats.connections}`
+          ])
+          mgr.disconnect(sid3)
+          serversById.set('jump', { ...serversById.get('jump')!, proxy: undefined })
+
+          // 5. 配置错误要给人话，不能静默卡住
+          // 真闭环：A → B → A（两个节点都要在配置表里，才能走到防环那一层）
+          serversById.set('loopA', { ...base, id: 'loopA', via: 'loopB' })
+          serversById.set('loopB', { ...serversById.get('jump')!, id: 'loopB', via: 'loopA' })
+          checks.push([
+            '防环：A → B → A 报「成环」',
+            await expectError(serversById.get('loopA')!, '成环'),
+            ''
+          ])
+          checks.push([
+            '跳板机被删除时报「不存在」',
+            await expectError({ ...base, via: 'missing-hop' }, '跳板机不存在'),
+            ''
+          ])
+
+          // 6. 断干净：会话表里不留残留
+          checks.push(['断连后会话清空', mgr.listSessions().length === 0, `${mgr.listSessions().length} 个残留`])
+
+          // 7. UI：新建连接对话框要显示新字段。表单改动光靠类型检查看不出渲染事故
+          await js(
+            `[...document.querySelectorAll('.actions .el-button')].find((b) => b.textContent.includes('新建连接'))?.click()`
+          )
+          await wait(800)
+          const dialog = (await js(`(() => {
+            const d = [...document.querySelectorAll('.el-dialog')].find((x) => x.textContent.includes('新建连接'))
+            if (!d) return { ok: false }
+            const t = d.textContent || ''
+            return {
+              ok: true,
+              via: t.includes('经由跳板机'),
+              proxy: t.includes('SOCKS5 代理'),
+              options: d.querySelectorAll('.el-select').length
+            }
+          })()`)) as { ok: boolean; via: boolean; proxy: boolean; options: number }
+          checks.push(['UI：跳板机/代理字段渲染', dialog.ok && dialog.via && dialog.proxy, ''])
+          await shot('thshell-tunnel-dialog.png')
+        } catch (err) {
+          checks.push(['tunnel 冒烟执行中断', false, String((err as Error)?.message ?? err)])
+        } finally {
+          mgr.disconnectAll()
+          for (const s of servers) {
+            try { s.server.close() } catch { /* 已关 */ }
+          }
+          try { socks.server.close() } catch { /* 已关 */ }
+        }
+
+        let failed = 0
+        for (const [name, ok, detail] of checks) {
+          if (!ok) failed += 1
+          console.log(`[smoke] ${ok ? 'PASS' : 'FAIL'} ${name}${detail ? '：' + detail : ''}`)
+        }
+        console.log(`[smoke] tunnel ${failed ? failed + ' 项失败' : '全部通过'}（${checks.length} 项）`)
+        finish()
+        return
+      }
+
+      /**
        * shots 模式：只做「把每个页面截齐」这一件事，不做断言。
        * 用 THSHELL_SHOT_DIR 指到项目外的目录，跑一次得到全套界面截图，用来交付/目检。
        * 顺序刻意从静态页走到活数据页：弹窗会抢焦点，放在最前面截完就关掉。
@@ -534,6 +859,30 @@ function createWindow(): void {
         console.log(
           `[smoke] ${cmdBad.includes('--tail 300') && !cmdBad.includes('rm -rf') ? 'PASS' : 'FAIL'} 非法 since 退回 tail 且不拼进命令 ${cmdBad}`
         )
+        // 流式跟随命令：按容器名（recreate 后重连命中新容器）、tail 边界、重连 tail=0
+        const followName = dockerLogsFollowCommand('landrevive-tomcat-1', 300)
+        const followZero = dockerLogsFollowCommand('landrevive-tomcat-1', 0)
+        // 注入型 ref 会被 safeRef 直接拒绝（throw）—— 这正是要的防护，接住就算 PASS
+        let injectedRef = ''
+        let refRejected = false
+        try {
+          injectedRef = dockerLogsFollowCommand('x; rm -rf /', 999999)
+        } catch {
+          refRejected = true
+        }
+        const followCap = dockerLogsFollowCommand('web', 999999)
+        console.log(
+          `[smoke] ${followName.includes('logs -f') && followName.includes('--tail 300') && followName.includes('landrevive-tomcat-1') && !followName.includes('--since') ? 'PASS' : 'FAIL'} 跟随命令按名字+行数取 ${followName}`
+        )
+        console.log(
+          `[smoke] ${followZero.includes('--tail 0') ? 'PASS' : 'FAIL'} 重连接续用 tail=0 ${followZero}`
+        )
+        console.log(
+          `[smoke] ${refRejected && !injectedRef.includes('rm -rf') ? 'PASS' : 'FAIL'} 注入型容器名被 safeRef 拒绝 ${refRejected ? '已拒绝' : injectedRef}`
+        )
+        console.log(
+          `[smoke] ${followCap.includes('--tail 5000') ? 'PASS' : 'FAIL'} tail 封顶 5000 ${followCap}`
+        )
 
         await wait(1500)
         await js(
@@ -657,6 +1006,16 @@ function createWindow(): void {
         })()`)) as { checked: boolean; dot: boolean; hint: boolean }
         console.log(
           `[smoke] ${liveUI.checked && liveUI.dot && liveUI.hint ? 'PASS' : 'FAIL'} 日志默认开着实时跟随 ${JSON.stringify(liveUI)}`
+        )
+        const liveHint = (await js(
+          `(document.querySelector('.log-hint')?.textContent || '').trim()`
+        )) as string
+        console.log(
+          `[smoke] ${liveHint === '跟随中' ? 'PASS' : 'FAIL'} 流式跟随着提示「跟随中」 ${liveHint}`
+        )
+        // 流式架构的核心标志：面板开着时主进程恰好挂着一条 -f 长连接（轮询架构没有这个概念）
+        console.log(
+          `[smoke] ${dockerLogStreams.size === 1 ? 'PASS' : 'FAIL'} 面板开着恰好一条日志流 ${dockerLogStreams.size} 条`
         )
 
         /**
@@ -843,10 +1202,18 @@ function createWindow(): void {
         await js(`window.getSelection()?.removeAllRanges()`)
         await wait(2400)
         if (inj2ok) {
-          const thawed = (await js(
-            `(document.querySelector('.log-body')?.textContent || '').includes(${JSON.stringify(mark2)})`
-          )) as boolean
-          console.log(`[smoke] ${thawed ? 'PASS' : 'FAIL'} 清空选区后立刻补上冻结期间的日志`)
+          const thawed = (await js(`(() => {
+            const el = document.querySelector('.log-body')
+            const t = el?.textContent || ''
+            return {
+              has: t.includes(${JSON.stringify(mark2)}),
+              partial: t.includes(${JSON.stringify(mark2.slice(0, 20))}),
+              reconnect: t.includes('重连'),
+              hint: (document.querySelector('.log-hint')?.textContent || '').trim(),
+              tail: t.slice(-160)
+            }
+          })()`)) as { has: boolean; partial: boolean; reconnect: boolean; hint: string; tail: string }
+          console.log(`[smoke] ${thawed.has ? 'PASS' : 'FAIL'} 清空选区后立刻补上冻结期间的日志 ${JSON.stringify(thawed)}`)
         }
 
         await js(
@@ -859,8 +1226,29 @@ function createWindow(): void {
         )
 
         await shot('thshell-docker-logs.png')
+
+        // 静态模式：关掉实时 → 长连接立即退掉；点刷新走一次性快照，内容照样在
+        await js(
+          `[...document.querySelectorAll('.log-dialog .el-checkbox')].find((el) => el.textContent.includes('实时'))?.querySelector('input')?.click()`
+        )
+        await wait(800)
+        console.log(
+          `[smoke] ${dockerLogStreams.size === 0 ? 'PASS' : 'FAIL'} 关掉实时后长连接已退 ${dockerLogStreams.size} 条`
+        )
+        await js(
+          `[...document.querySelectorAll('.log-dialog .el-button')].find((b) => b.textContent.includes('刷新'))?.click()`
+        )
+        await wait(1500)
+        const snapLen = (await js(
+          `(document.querySelector('.log-body')?.textContent || '').trim().length`
+        )) as number
+        console.log(`[smoke] ${snapLen > 20 ? 'PASS' : 'FAIL'} 静态快照刷新仍有内容 ${snapLen}`)
+
         await js(`document.querySelector('.log-dialog .el-dialog__headerbtn')?.click()`)
         await wait(600)
+        console.log(
+          `[smoke] ${dockerLogStreams.size === 0 ? 'PASS' : 'FAIL'} 关闭面板后日志流清零（不泄漏通道） ${dockerLogStreams.size} 条`
+        )
 
         // 详情（stats + inspect 关键字段）
         await js(`document.querySelector('.dk .row [data-op="detail"]')?.click()`)
@@ -1231,6 +1619,9 @@ function createWindow(): void {
       // store 后门直接塞假页签，重点看"菜单项、禁用态、关闭后还剩谁"。
       if (mode === 'tabs') {
         await wait(1500)
+        // 卡片式标签的设计稿是按浅色给的（灰边 #B4B2A9 / 绿线 #00A870），
+        // 这一组显式切浅色，颜色断言才能卡死具体值而不随默认主题漂移。
+        await js(`document.documentElement.dataset.theme = 'light'`)
 
         const seed = async (n: number, active: number) =>
           js(`(() => {
@@ -1264,14 +1655,19 @@ function createWindow(): void {
             return 'ok'
           })()`)
 
-        /** 空白区域右键：不指向任何页签，应该落到当前活动页签上 */
+        /**
+         * 空白区域右键：不指向任何页签，应该落到当前活动页签上。
+         * 分段式标签栏里 .tabs 是贴内容的窄轨道，右侧 -6 会落在最后一个页签上，
+         * 所以改点轨道与会话数之间的 gap（落 .tabbar 空白，冒泡到 onBlankMenu）。
+         */
         const rightClickBlank = () =>
           js(`(() => {
-            const el = document.querySelector('.tabbar .tabs')
-            if (!el) return 'no-bar'
-            const r = el.getBoundingClientRect()
-            el.dispatchEvent(new MouseEvent('contextmenu', {
-              bubbles: true, cancelable: true, clientX: r.right - 6, clientY: r.top + 12
+            const bar = document.querySelector('.tabbar')
+            const track = document.querySelector('.tabbar .tabs')
+            if (!bar || !track) return 'no-bar'
+            const r = track.getBoundingClientRect()
+            bar.dispatchEvent(new MouseEvent('contextmenu', {
+              bubbles: true, cancelable: true, clientX: r.right + 30, clientY: r.top + 15
             }))
             return 'ok'
           })()`)
@@ -1321,6 +1717,103 @@ function createWindow(): void {
         }
 
         const checks: [string, boolean, string][] = []
+
+        // 分段式标签栏：必须和工具栏 .seg 这套分段控件共用配色（用户圈出两处要求一致）
+        await seed(3, 1)
+        await wait(200)
+        const look = (await js(`(() => {
+          const tabs = [...document.querySelectorAll('.tabbar .tab')]
+          const active = tabs.find((t) => t.classList.contains('active'))
+          const idle = tabs.find((t) => !t.classList.contains('active'))
+          const track = document.querySelector('.tabbar .tabs')
+          /* 工具栏那套分段控件，作为"应该长一样"的对照物 */
+          const seg = document.querySelector('.pane-head .seg')
+          const segActive = document.querySelector('.pane-head .seg-btn.active')
+          const segIdle = [...document.querySelectorAll('.pane-head .seg-btn')].find((b) => !b.classList.contains('active'))
+          const cs = (el) => getComputedStyle(el)
+          /* 用临时元素把 --success 解析成 rgb，深浅主题都能比对，不写死色值 */
+          const probe = document.createElement('span')
+          probe.style.color = 'var(--success)'
+          document.body.appendChild(probe)
+          const successRgb = cs(probe).color
+          probe.remove()
+          return {
+            successRgb,
+            trackBg: track ? cs(track).backgroundColor : '',
+            trackRadius: track ? cs(track).borderRadius : '',
+            activeBg: active ? cs(active).backgroundImage : '',
+            activeColor: active ? cs(active).color : '',
+            idleBg: idle ? cs(idle).backgroundColor : '',
+            segTrackBg: seg ? cs(seg).backgroundColor : '',
+            segTrackRadius: seg ? cs(seg).borderRadius : '',
+            segActiveBg: segActive ? cs(segActive).backgroundImage : '',
+            segActiveColor: segActive ? cs(segActive).color : '',
+            segIdleBg: segIdle ? cs(segIdle).backgroundColor : '',
+            /* 关闭按钮默认隐藏，鼠标移到标签上才显形（:hover 合成事件测不了，这里只卡默认态） */
+            closeOpacity: active && active.querySelector('.close-btn') ? cs(active.querySelector('.close-btn')).opacity : '',
+            idleDot: idle && idle.querySelector('.status-dot') ? cs(idle.querySelector('.status-dot')).backgroundColor : '',
+            activeDot: active && active.querySelector('.status-dot') ? cs(active.querySelector('.status-dot')).backgroundColor : '',
+            /* 绿点不加描边，和其他状态圆点一致（上一版加过深色描边，用户嫌脏要求去掉） */
+            activeDotShadow: active && active.querySelector('.status-dot') ? cs(active.querySelector('.status-dot')).boxShadow : ''
+          }
+        })()`)) as {
+          successRgb: string
+          trackBg: string
+          trackRadius: string
+          activeBg: string
+          activeColor: string
+          idleBg: string
+          segTrackBg: string
+          segTrackRadius: string
+          segActiveBg: string
+          segActiveColor: string
+          segIdleBg: string
+          closeOpacity: string
+          idleDot: string
+          activeDot: string
+          activeDotShadow: string
+        }
+        checks.push([
+          '标签轨道背景 = 工具栏轨道背景',
+          !!look.trackBg && look.trackBg === look.segTrackBg,
+          `标签 ${look.trackBg} / 工具栏 ${look.segTrackBg}`
+        ])
+        checks.push([
+          '标签轨道圆角 = 工具栏轨道圆角',
+          look.trackRadius === look.segTrackRadius && look.trackRadius === '7px',
+          `${look.trackRadius} / ${look.segTrackRadius}`
+        ])
+        checks.push([
+          '标签选中背景 = 工具栏选中背景（青绿渐变）',
+          !!look.activeBg && look.activeBg === look.segActiveBg && look.activeBg.includes('gradient'),
+          `标签 ${look.activeBg} / 工具栏 ${look.segActiveBg}`
+        ])
+        checks.push([
+          '标签选中文字色 = 工具栏选中文字色',
+          !!look.activeColor && look.activeColor === look.segActiveColor,
+          `标签 ${look.activeColor} / 工具栏 ${look.segActiveColor}`
+        ])
+        checks.push([
+          '标签未选中背景 = 工具栏未选中背景',
+          look.idleBg === look.segIdleBg &&
+            (look.idleBg === 'rgba(0, 0, 0, 0)' || look.idleBg === 'transparent'),
+          `标签 ${look.idleBg} / 工具栏 ${look.segIdleBg}`
+        ])
+        checks.push([
+          '已连接标签圆点为绿色（含选中态）',
+          !!look.successRgb && look.idleDot === look.successRgb && look.activeDot === look.successRgb,
+          `未选中 ${look.idleDot} / 选中 ${look.activeDot} / 期望 ${look.successRgb}`
+        ])
+        checks.push([
+          '圆点无描边（和其他状态一致）',
+          look.activeDotShadow === 'none',
+          look.activeDotShadow
+        ])
+        checks.push([
+          '关闭按钮默认隐藏（hover 才显形）',
+          look.closeOpacity === '0',
+          `opacity=${look.closeOpacity}`
+        ])
 
         // 5 个页签，活动页在中间；右键第 2 个
         await seed(5, 2)
@@ -1375,6 +1868,11 @@ function createWindow(): void {
          * capturePage 会让窗口短暂失焦，而失焦会触发菜单的 closeMenu ——
          * 先截图再点菜单项，就会出现"断言全过、点击全落空"的诡异现象（踩过）。
          */
+        // 无菜单的卡片样式截图，直接对标用户给的设计稿
+        await seed(3, 1)
+        await wait(300)
+        await shot('thshell-tabs-cards.png')
+
         await seed(5, 2)
         await wait(250)
         await rightClickTab(1)
@@ -2934,7 +3432,19 @@ function createWindow(): void {
           'nameserver 114.114.114.114',
           '@@WHO@@',
           'root     pts/0        2026-11-09 16:45 (10.200.58.237)',
-          'root     pts/1        2026-11-09 17:02 ()'
+          'root     pts/1        2026-11-09 17:02 ()',
+          '@@CRON@@',
+          '###SRC:u:root',
+          '# collectd 示例注释',
+          'PATH=/usr/local/sbin:/usr/bin',
+          '*/5 * * * * /usr/sbin/ntpdate pool.ntp.org >/dev/null 2>&1',
+          '0 3 * * * /root/backup.sh',
+          '@reboot /usr/local/bin/agentd --start',
+          '###SRC:f:/etc/crontab',
+          'SHELL=/bin/sh',
+          '17 * * * * root cd / && run-parts --report /etc/cron.hourly',
+          '###SRC:f:/etc/cron.d/sysstat',
+          '10 0 * * * root /usr/lib64/sa/sa1 600 6 &'
         ].join('\n')
 
         const fakeExec = async () => ({ code: 0, stdout: canned, stderr: '' })
@@ -2967,7 +3477,32 @@ function createWindow(): void {
           ['docker0 是 DOWN', docker0?.up === false, `${docker0?.up}`],
           ['默认网关', s?.gateways[0] === '172.30.11.1', (s?.gateways ?? []).join(',')],
           ['DNS 两条', s?.dns.length === 2, (s?.dns ?? []).join(',')],
-          ['登录会话两条', s?.sessions.length === 2, `${s?.sessions.length}`]
+          ['登录会话两条', s?.sessions.length === 2, `${s?.sessions.length}`],
+          /**
+           * 定时任务解析：用户 crontab（不带 user 列）、/etc/crontab 与 /etc/cron.d（带 user 列）、
+           * @reboot 特殊表达式、注释和环境变量赋值行不进任务列表。
+           */
+          ['定时任务条数', s?.cronJobs.length === 5, `${s?.cronJobs.length}`],
+          [
+            '定时任务：注释和环境变量行没被当成任务',
+            (s?.cronJobs.filter((j) => j.source === '用户 root') ?? []).length === 3,
+            (s?.cronJobs.map((j) => j.source) ?? []).join(', ')
+          ],
+          [
+            '定时任务：/etc/crontab 带 user 列',
+            s?.cronJobs.find((j) => j.source === '/etc/crontab')?.runUser === 'root',
+            s?.cronJobs.find((j) => j.source === '/etc/crontab')?.command ?? '空'
+          ],
+          [
+            '定时任务：@reboot 特殊表达式',
+            s?.cronJobs.some((j) => j.schedule === '@reboot' && j.command.includes('agentd')),
+            ''
+          ],
+          [
+            '定时任务：cron.d 命令原样保留',
+            s?.cronJobs.find((j) => j.source === '/etc/cron.d/sysstat')?.command === '/usr/lib64/sa/sa1 600 6 &',
+            s?.cronJobs.find((j) => j.source === '/etc/cron.d/sysstat')?.command ?? '空'
+          ]
         ]
 
         /**
@@ -3047,19 +3582,72 @@ function createWindow(): void {
           const ifaces = document.querySelectorAll('.sys .iface').length
           const table = document.querySelector('.sys .tbl')?.textContent || ''
           const body = document.querySelector('.sys-body')?.textContent || ''
-          return { rows, ifaces, overlay: table.includes('overlay2'), fold: !!document.querySelector('.sys .extra-toggle'), unsupported: body.includes('没有返回系统信息') }
+          // 挂载点路径很长时必须换行显示，不许溢出被右边的列盖住：
+          // overflow-wrap 生效的话 scrollWidth 不会超过 clientWidth。
+          // 注意 .dev（truncate 省略号）不能进这个检查——它的 scrollWidth 本来就 > clientWidth。
+          const mntOverflow = [...document.querySelectorAll('.sys .c-mnt, .sys .c-mnt .mnt')].filter(
+            (el) => el.scrollWidth > el.clientWidth + 1
+          ).length
+          return { rows, ifaces, overlay: table.includes('overlay2'), fold: !!document.querySelector('.sys .extra-toggle'), unsupported: body.includes('没有返回系统信息'), mntOverflow }
         })()`)) as {
           rows: number
           ifaces: number
           overlay: boolean
           fold: boolean
           unsupported: boolean
+          mntOverflow: number
         }
         checks.push(['真机：磁盘行渲染', dom.rows > 0, `${dom.rows} 行`])
         checks.push(['真机：滤掉 docker 分层挂载', !dom.overlay, ''])
         checks.push(['真机：业务网卡渲染', dom.ifaces > 0, `${dom.ifaces} 张`])
         checks.push(['真机：虚拟网卡折叠', dom.fold === true, ''])
         checks.push(['真机：采到了系统信息', !dom.unsupported, ''])
+        checks.push([
+          '真机：挂载点长路径不溢出（换行显示）',
+          dom.mntOverflow === 0,
+          `${dom.mntOverflow} 个单元格溢出`
+        ])
+
+        // 真机 206 的挂载点都不长，断行行为测不出来：临时把第一个挂载点换成
+        // 64 位容器 id 级别的超长路径，验证 overflow-wrap 真的按字符断行（测完还原）。
+        const wrapProbe = (await js(`(() => {
+          const mnt = document.querySelector('.sys .c-mnt .mnt')
+          if (!mnt) return { ok: false }
+          const original = mnt.textContent
+          mnt.textContent = '/data/housenexus.docker/containers/f797bd2030bef18cb5336ab424bdf18e724f5e8a99684acdcddfe4bdd118cf6/mounts/shm'
+          const fit = mnt.scrollWidth <= mnt.clientWidth + 1
+          const height = mnt.getBoundingClientRect().height
+          mnt.textContent = original
+          return { ok: fit, height: Math.round(height), style: getComputedStyle(mnt).overflowWrap }
+        })()`)) as { ok: boolean; height?: number; style?: string }
+        checks.push([
+          '真机：注入超长路径后按字符断行',
+          wrapProbe.ok === true,
+          `overflow-wrap=${wrapProbe.style ?? '无'}，断行后高度=${wrapProbe.height ?? '?'}px`
+        ])
+
+        // 定时任务 UI：行要渲染出来、标准表达式要有中文翻译、超长命令不允许横向溢出
+        const cronUi = (await js(`(() => {
+          const rows = [...document.querySelectorAll('.sys .cron-row')]
+          const descs = rows.filter((r) => (r.querySelector('.cron-desc')?.textContent || '').trim()).length
+          const overflow = rows.filter((r) => {
+            const c = r.querySelector('.cron-cmd')
+            return c && c.scrollWidth > c.clientWidth + 1
+          }).length
+          return { total: rows.length, descs, overflow }
+        })()`)) as { total: number; descs: number; overflow: number }
+        checks.push(['真机：定时任务行渲染', cronUi.total > 0, `${cronUi.total} 条`])
+        checks.push([
+          '真机：cron 表达式翻译成中文',
+          cronUi.descs > 0,
+          `${cronUi.descs}/${cronUi.total} 条有翻译`
+        ])
+        checks.push(['真机：命令长路径不溢出', cronUi.overflow === 0, `${cronUi.overflow} 条溢出`])
+        await wait(400)
+        // 定时任务区块在页面下半部，先滚过去再拍，否则截图里看不到
+        await js(`document.querySelector('.sys .cron-row')?.scrollIntoView({ block: 'center' })`)
+        await wait(400)
+        await shot('thshell-cron.png')
         await wait(400)
         await shot('thshell-sysinfo.png')
         // 网络和会话在折叠线以下，滚到底再拍一张
@@ -5655,7 +6243,19 @@ function createWindow(): void {
           'nameserver 114.114.114.114',
           '@@WHO@@',
           'root     pts/0        2026-11-09 16:45 (10.200.58.237)',
-          'root     pts/1        2026-11-09 17:02 ()'
+          'root     pts/1        2026-11-09 17:02 ()',
+          '@@CRON@@',
+          '###SRC:u:root',
+          '# collectd 示例注释',
+          'PATH=/usr/local/sbin:/usr/bin',
+          '*/5 * * * * /usr/sbin/ntpdate pool.ntp.org >/dev/null 2>&1',
+          '0 3 * * * /root/backup.sh',
+          '@reboot /usr/local/bin/agentd --start',
+          '###SRC:f:/etc/crontab',
+          'SHELL=/bin/sh',
+          '17 * * * * root cd / && run-parts --report /etc/cron.hourly',
+          '###SRC:f:/etc/cron.d/sysstat',
+          '10 0 * * * root /usr/lib64/sa/sa1 600 6 &'
         ].join('\n')
 
         const fakeExec = async () => ({ code: 0, stdout: canned, stderr: '' })
@@ -5688,7 +6288,32 @@ function createWindow(): void {
           ['docker0 是 DOWN', docker0?.up === false, `${docker0?.up}`],
           ['默认网关', s?.gateways[0] === '172.30.11.1', (s?.gateways ?? []).join(',')],
           ['DNS 两条', s?.dns.length === 2, (s?.dns ?? []).join(',')],
-          ['登录会话两条', s?.sessions.length === 2, `${s?.sessions.length}`]
+          ['登录会话两条', s?.sessions.length === 2, `${s?.sessions.length}`],
+          /**
+           * 定时任务解析：用户 crontab（不带 user 列）、/etc/crontab 与 /etc/cron.d（带 user 列）、
+           * @reboot 特殊表达式、注释和环境变量赋值行不进任务列表。
+           */
+          ['定时任务条数', s?.cronJobs.length === 5, `${s?.cronJobs.length}`],
+          [
+            '定时任务：注释和环境变量行没被当成任务',
+            (s?.cronJobs.filter((j) => j.source === '用户 root') ?? []).length === 3,
+            (s?.cronJobs.map((j) => j.source) ?? []).join(', ')
+          ],
+          [
+            '定时任务：/etc/crontab 带 user 列',
+            s?.cronJobs.find((j) => j.source === '/etc/crontab')?.runUser === 'root',
+            s?.cronJobs.find((j) => j.source === '/etc/crontab')?.command ?? '空'
+          ],
+          [
+            '定时任务：@reboot 特殊表达式',
+            s?.cronJobs.some((j) => j.schedule === '@reboot' && j.command.includes('agentd')),
+            ''
+          ],
+          [
+            '定时任务：cron.d 命令原样保留',
+            s?.cronJobs.find((j) => j.source === '/etc/cron.d/sysstat')?.command === '/usr/lib64/sa/sa1 600 6 &',
+            s?.cronJobs.find((j) => j.source === '/etc/cron.d/sysstat')?.command ?? '空'
+          ]
         ]
 
         /**
@@ -5768,19 +6393,72 @@ function createWindow(): void {
           const ifaces = document.querySelectorAll('.sys .iface').length
           const table = document.querySelector('.sys .tbl')?.textContent || ''
           const body = document.querySelector('.sys-body')?.textContent || ''
-          return { rows, ifaces, overlay: table.includes('overlay2'), fold: !!document.querySelector('.sys .extra-toggle'), unsupported: body.includes('没有返回系统信息') }
+          // 挂载点路径很长时必须换行显示，不许溢出被右边的列盖住：
+          // overflow-wrap 生效的话 scrollWidth 不会超过 clientWidth。
+          // 注意 .dev（truncate 省略号）不能进这个检查——它的 scrollWidth 本来就 > clientWidth。
+          const mntOverflow = [...document.querySelectorAll('.sys .c-mnt, .sys .c-mnt .mnt')].filter(
+            (el) => el.scrollWidth > el.clientWidth + 1
+          ).length
+          return { rows, ifaces, overlay: table.includes('overlay2'), fold: !!document.querySelector('.sys .extra-toggle'), unsupported: body.includes('没有返回系统信息'), mntOverflow }
         })()`)) as {
           rows: number
           ifaces: number
           overlay: boolean
           fold: boolean
           unsupported: boolean
+          mntOverflow: number
         }
         checks.push(['真机：磁盘行渲染', dom.rows > 0, `${dom.rows} 行`])
         checks.push(['真机：滤掉 docker 分层挂载', !dom.overlay, ''])
         checks.push(['真机：业务网卡渲染', dom.ifaces > 0, `${dom.ifaces} 张`])
         checks.push(['真机：虚拟网卡折叠', dom.fold === true, ''])
         checks.push(['真机：采到了系统信息', !dom.unsupported, ''])
+        checks.push([
+          '真机：挂载点长路径不溢出（换行显示）',
+          dom.mntOverflow === 0,
+          `${dom.mntOverflow} 个单元格溢出`
+        ])
+
+        // 真机 206 的挂载点都不长，断行行为测不出来：临时把第一个挂载点换成
+        // 64 位容器 id 级别的超长路径，验证 overflow-wrap 真的按字符断行（测完还原）。
+        const wrapProbe = (await js(`(() => {
+          const mnt = document.querySelector('.sys .c-mnt .mnt')
+          if (!mnt) return { ok: false }
+          const original = mnt.textContent
+          mnt.textContent = '/data/housenexus.docker/containers/f797bd2030bef18cb5336ab424bdf18e724f5e8a99684acdcddfe4bdd118cf6/mounts/shm'
+          const fit = mnt.scrollWidth <= mnt.clientWidth + 1
+          const height = mnt.getBoundingClientRect().height
+          mnt.textContent = original
+          return { ok: fit, height: Math.round(height), style: getComputedStyle(mnt).overflowWrap }
+        })()`)) as { ok: boolean; height?: number; style?: string }
+        checks.push([
+          '真机：注入超长路径后按字符断行',
+          wrapProbe.ok === true,
+          `overflow-wrap=${wrapProbe.style ?? '无'}，断行后高度=${wrapProbe.height ?? '?'}px`
+        ])
+
+        // 定时任务 UI：行要渲染出来、标准表达式要有中文翻译、超长命令不允许横向溢出
+        const cronUi = (await js(`(() => {
+          const rows = [...document.querySelectorAll('.sys .cron-row')]
+          const descs = rows.filter((r) => (r.querySelector('.cron-desc')?.textContent || '').trim()).length
+          const overflow = rows.filter((r) => {
+            const c = r.querySelector('.cron-cmd')
+            return c && c.scrollWidth > c.clientWidth + 1
+          }).length
+          return { total: rows.length, descs, overflow }
+        })()`)) as { total: number; descs: number; overflow: number }
+        checks.push(['真机：定时任务行渲染', cronUi.total > 0, `${cronUi.total} 条`])
+        checks.push([
+          '真机：cron 表达式翻译成中文',
+          cronUi.descs > 0,
+          `${cronUi.descs}/${cronUi.total} 条有翻译`
+        ])
+        checks.push(['真机：命令长路径不溢出', cronUi.overflow === 0, `${cronUi.overflow} 条溢出`])
+        await wait(400)
+        // 定时任务区块在页面下半部，先滚过去再拍，否则截图里看不到
+        await js(`document.querySelector('.sys .cron-row')?.scrollIntoView({ block: 'center' })`)
+        await wait(400)
+        await shot('thshell-cron.png')
         await wait(400)
         await shot('thshell-sysinfo.png')
         // 网络和会话在折叠线以下，滚到底再拍一张
@@ -8564,6 +9242,8 @@ function registerIpc(): void {
   })
 
   // ---------- SSH ----------
+  // docker logs -f 长连接日志流的登记表与清理函数在模块顶层（dockerLogStreams / clearDockerLogStreams），
+  // 因为 ssh:disconnect 注册、Docker IPC 注册、docker 冒烟断言三处都要访问。
   register('ssh:connect', (config: ServerConfig, cols: number, rows: number) =>
     ssh.connect(config, cols, rows)
   )
@@ -8572,6 +9252,7 @@ function registerIpc(): void {
     clearMetricsState(sessionId)
     clearProcState(sessionId)
     clearServiceState(sessionId)
+    clearDockerLogStreams(sessionId)
   })
   ipcMain.on('ssh:write', (_e, sessionId: string, data: string) => ssh.write(sessionId, data))
   ipcMain.on('ssh:resize', (_e, sessionId: string, cols: number, rows: number) =>
@@ -8668,6 +9349,33 @@ function registerIpc(): void {
   register('docker:container-logs', (sessionId: string, id: string, tail?: number, since?: string) =>
     dockerContainerLogs(dock(sessionId), id, tail, since)
   )
+
+  // ---------- docker logs -f 长连接日志流 ----------
+  // 一条 streamId 对应一个常驻 SSH exec 通道。新日志由 ssh 数据事件推给渲染层，
+  // 不再轮询 --since —— 轮询在容器重启/重建场景会跟丢（旧游标、旧容器 ID）。
+  // 登记表 dockerLogStreams 定义在 SSH 区（ssh:disconnect 清理要用）。
+  register('docker:logs-follow', (sessionId: string, ref: string, tail: number) => {
+    const streamId = randomUUID()
+    const follow = ssh.execFollow(
+      sessionId,
+      dockerLogsFollowCommand(ref, tail),
+      (data) => safeSend('docker:logdata', { streamId, data }),
+      ({ code, error }) => {
+        dockerLogStreams.delete(streamId)
+        safeSend('docker:logstate', {
+          streamId,
+          status: error ? 'error' : 'ended',
+          message: error ?? (code !== 0 ? `docker logs 退出码 ${code}` : undefined)
+        })
+      }
+    )
+    dockerLogStreams.set(streamId, { sessionId, stop: follow.stop })
+    return streamId
+  })
+  register('docker:logs-follow-stop', (streamId: string) => {
+    dockerLogStreams.get(streamId)?.stop()
+    dockerLogStreams.delete(streamId)
+  })
   register('docker:container-detail', (sessionId: string, id: string) =>
     dockerContainerDetail(dock(sessionId), id)
   )

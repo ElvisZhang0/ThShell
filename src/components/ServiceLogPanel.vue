@@ -149,6 +149,26 @@ function onKeydown(event: KeyboardEvent) {
     return
   }
   if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return
+  // Ctrl+A 只圈日志区，别让浏览器把整个页面（侧边栏、标签栏）一起选进去；
+  // 输入框里不抢。和 Docker 日志面板保持一致。
+  if (event.key.toLowerCase() === 'a') {
+    const target = event.target instanceof HTMLElement ? event.target : null
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+    ) {
+      return
+    }
+    const el = bodyEl.value
+    if (!el) return
+    event.preventDefault()
+    const range = document.createRange()
+    range.selectNodeContents(el)
+    const sel = window.getSelection()
+    sel?.removeAllRanges()
+    sel?.addRange(range)
+    return
+  }
   if (event.key.toLowerCase() !== 'c') return
   const sel = window.getSelection()
   if (!sel || sel.isCollapsed) return
@@ -351,7 +371,8 @@ onBeforeUnmount(() => {
   padding: 6px 12px 10px;
   /* 日志要能选中复制：全局 body 上是 user-select:none，这里必须显式放开 */
   user-select: text;
-  cursor: text;
+  /* 不能写 cursor: text：Chromium 会把它连滚动条一起应用，滚动条悬停变 I 型光标 */
+  cursor: auto;
 }
 
 .lg-body ::selection {

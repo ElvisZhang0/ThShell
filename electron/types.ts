@@ -5,6 +5,17 @@
 
 export type AuthType = 'password' | 'key'
 
+/**
+ * SOCKS5 代理（形态 C：机关单位的零信任/VPN 客户端如 EasyConnect、iOA 在本机
+ * 起代理后，SSH 流量经代理进入内网）。纯类型，真正的握手在连接层用 socks 库做。
+ */
+export interface Socks5Proxy {
+  host: string
+  port: number
+  username?: string
+  password?: string
+}
+
 /** 一台被托管的服务器连接配置 */
 export interface ServerConfig {
   id: string
@@ -21,6 +32,14 @@ export interface ServerConfig {
   /** 标签色，用于区分环境（生产/测试） */
   color?: string
   note?: string
+  /**
+   * 跳板机（形态 A：JumpServer 等堡垒机）：另一台 ServerConfig 的 id。
+   * 先 SSH 登上跳板机，再从它转发到本条的 host:port（direct-tcpip，等价 ProxyJump）。
+   * 跳板机自己也可以带 proxy / 再带 via（链式），解析时防环。
+   */
+  via?: string
+  /** SOCKS5 代理，连接先过代理再握手 SSH；与 via 可叠加（代理 → 跳板 → 目标） */
+  proxy?: Socks5Proxy
   createdAt: number
   lastUsedAt?: number
 }
@@ -409,6 +428,24 @@ export interface LoginSession {
 }
 
 /**
+ * 一条定时任务。来源有三处：
+ * - 用户 crontab（/var/spool/cron/<user>，root 用 crontab -l -u 逐个读）
+ * - /etc/crontab、/etc/anacrontab（带 user 字段）
+ * - /etc/cron.d/*（带 user 字段，软件包装的定时任务都在这）
+ * schedule 是原始表达式（含 @reboot 这类特殊形式），中文翻译由前端用 cronstrue 做。
+ */
+export interface CronJob {
+  /** 任务来源："用户 root" / "/etc/cron.d/sysstat" */
+  source: string
+  /** file 类来源（/etc/crontab、cron.d）第 6 列指定的运行用户；用户 crontab 没有 */
+  runUser: string
+  /** 原始 cron 表达式（例如每 5 分钟一次、@reboot 这类特殊形式） */
+  schedule: string
+  /** 命令原文 */
+  command: string
+}
+
+/**
  * 服务器静态信息快照。
  * 和 MetricSnapshot 分开：那个是每 3 秒刷一次的资源曲线，这个是"进来时看一眼"的机器档案。
  */
@@ -440,6 +477,7 @@ export interface SystemInfo {
   gateways: string[]
   dns: string[]
   sessions: LoginSession[]
+  cronJobs: CronJob[]
 }
 
 export interface FileEntry {
@@ -727,6 +765,19 @@ export interface DockerContainer {
   labels: string
 }
 
+/** docker logs -f 流的一块输出（可能是半行、多行，渲染层自己按行缓冲） */
+export interface DockerLogEvent {
+  streamId: string
+  data: string
+}
+
+/** 日志流结束：ended=命令正常退出（容器停止/被删/SSH断），error=通道建立失败 */
+export interface DockerLogState {
+  streamId: string
+  status: 'ended' | 'error'
+  message?: string
+}
+
 export interface DockerImage {
   id: string
   repository: string
@@ -954,6 +1005,11 @@ export interface ThShellApi {
       force?: boolean
     ) => Promise<string>
     containerLogs: (sessionId: string, id: string, tail?: number, since?: string) => Promise<string>
+    /** 开一条 docker logs -f 长连接流，返回 streamId；新数据走 onLogData 事件推 */
+    logsFollow: (sessionId: string, ref: string, tail: number) => Promise<string>
+    logsFollowStop: (streamId: string) => Promise<void>
+    onLogData: (cb: (payload: DockerLogEvent) => void) => () => void
+    onLogState: (cb: (payload: DockerLogState) => void) => () => void
     containerDetail: (sessionId: string, id: string) => Promise<DockerContainerDetail>
     images: (sessionId: string) => Promise<DockerImage[]>
     pullImage: (sessionId: string, ref: string) => Promise<string>

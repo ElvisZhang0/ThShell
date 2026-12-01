@@ -1,4 +1,4 @@
-import type { DiskMount, LoginSession, NetInterface, SystemInfo } from '../types'
+import type { CronJob, DiskMount, LoginSession, NetInterface, SystemInfo } from '../types'
 import type { ExecFn } from './metrics'
 
 /**
@@ -30,7 +30,15 @@ const SCRIPT = [
   'echo @@ADDR@@; ip -o addr 2>/dev/null',
   'echo @@ROUTE@@; ip route 2>/dev/null',
   'echo @@DNS@@; grep -E "^nameserver" /etc/resolv.conf 2>/dev/null',
-  'echo @@WHO@@; who 2>/dev/null'
+  'echo @@WHO@@; who 2>/dev/null',
+  // 定时任务：三处来源一次拿齐。
+  // 块与块之间用 ###SRC:u:<来源> / ###SRC:f:<文件> 分隔 —— 别用 @@，整段输出要按 @@ 切分；
+  // ### 开头在 cron 文件里只会出现在注释里，叫这个名字不会撞上真实内容
+  'echo @@CRON@@; ('
+  + 'for u in $(cut -d: -f1 /etc/passwd 2>/dev/null); do '
+  + 'c=$(crontab -l -u "$u" 2>/dev/null); [ -n "$c" ] && printf \'###SRC:u:%s\\n%s\\n\' "$u" "$c"; done; '
+  + 'for f in /etc/crontab /etc/anacrontab; do [ -r "$f" ] && printf \'###SRC:f:%s\\n\' "$f" && cat "$f"; done; '
+  + 'for f in /etc/cron.d/*; do [ -r "$f" ] && printf \'###SRC:f:%s\\n\' "$f" && cat "$f"; done)'
 ].join('; ')
 
 /** os-release 是 KEY="VALUE" 格式，只要 PRETTY_NAME */
@@ -144,6 +152,58 @@ function parseSessions(raw: string): LoginSession[] {
   return out
 }
 
+/**
+ * 解析 @@CRON@@ 段。###SRC 开头的行是来源标记，其余按 crontab 语法逐行拆：
+ * - 注释行（# 开头）和环境变量赋值行（PATH=、MAILTO=）不是任务，跳过
+ * - @reboot / @daily 这类单字段特殊表达式也算任务
+ * - /etc/crontab、/etc/anacrontab、/etc/cron.d/* 的行比用户 crontab 多一列运行用户
+ *   （5 个时间字段 + user + 命令），命令里可以有任意空格，所以 user 之后的整段都是命令
+ */
+function parseCron(raw: string): CronJob[] {
+  const jobs: CronJob[] = []
+  let source = ''
+  let hasUserField = false
+  for (const rawLine of raw.split('\n')) {
+    const line = rawLine.trim()
+    const src = /^###SRC:([uf]):(.+)$/.exec(line)
+    if (src) {
+      // u = 用户 crontab（来源记成"用户 xxx"）；f = 系统文件（来源记成文件路径）
+      hasUserField = src[1] === 'f'
+      source = src[1] === 'u' ? `用户 ${src[2]}` : src[2]
+      continue
+    }
+    if (!source || !line || line.startsWith('#')) continue
+    // 环境变量赋值行：等号左边是合法的 shell 变量名
+    if (/^[A-Za-z_][A-Za-z0-9_]*\s*=/.test(line)) continue
+
+    const tokens = line.split(/\s+/)
+    let schedule = ''
+    let runUser = ''
+    let command = ''
+    if (tokens[0].startsWith('@')) {
+      schedule = tokens[0]
+      if (hasUserField) {
+        runUser = tokens[1] ?? ''
+        command = tokens.slice(2).join(' ')
+      } else {
+        command = tokens.slice(1).join(' ')
+      }
+    } else {
+      if (tokens.length < 6) continue
+      schedule = tokens.slice(0, 5).join(' ')
+      if (hasUserField) {
+        runUser = tokens[5]
+        command = tokens.slice(6).join(' ')
+      } else {
+        command = tokens.slice(5).join(' ')
+      }
+    }
+    if (!command) continue
+    jobs.push({ source, runUser, schedule, command })
+  }
+  return jobs
+}
+
 export async function collectSystemInfo(exec: ExecFn): Promise<SystemInfo | null> {
   let stdout: string
   try {
@@ -248,6 +308,7 @@ export async function collectSystemInfo(exec: ExecFn): Promise<SystemInfo | null
     nets: parseNets(pick('LINK'), pick('ADDR')),
     gateways,
     dns,
-    sessions: parseSessions(pick('WHO'))
+    sessions: parseSessions(pick('WHO')),
+    cronJobs: parseCron(pick('CRON'))
   }
 }

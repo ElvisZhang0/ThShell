@@ -222,8 +222,8 @@ function spinning(kind: ViewKind): boolean {
   gap: 2px;
   padding: 2px;
   border-radius: 7px;
-  background: var(--bg-base);
-  border: 1px solid var(--border-soft);
+  background: var(--seg-track-bg);
+  border: 1px solid var(--seg-track-border);
 }
 
 .seg-btn {
@@ -258,8 +258,8 @@ function spinning(kind: ViewKind): boolean {
 }
 
 .seg-btn.active {
-  color: #062520;
-  background: linear-gradient(135deg, #5eead4, #2dd4bf);
+  color: var(--seg-btn-active-fg);
+  background: var(--seg-btn-active-bg);
   font-weight: 600;
 }
 
