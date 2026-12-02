@@ -65,7 +65,7 @@ jobs:
       # 前端 + 主进程一起构建（vue-tsc 顺带做类型检查，类型错就不出包）
       - run: pnpm build
 
-      # 四个 Docker / Compose 二进制约 290MB，不进仓库，打包前拉一遍。
+      # 六个 Docker / Compose 二进制约 437MB（x64 / arm64 / armhf 各一套），不进仓库，打包前拉一遍。
       # 脚本按 manifest.json 里的 sha256 校验，脚本内自带 GitHub 镜像回退。
       # 这一步失败就别往下打了：少了内置包，一键安装功能在包里是残缺的。
       - name: 下载 Docker 离线安装包
