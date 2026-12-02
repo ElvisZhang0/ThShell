@@ -57,6 +57,13 @@ import {
 } from './modules/docker'
 import { registryLogin, registryPush } from './modules/docker-registry'
 import {
+  bundledBinDir,
+  bundleArchDir,
+  installDocker,
+  normalizeArch,
+  probeInstall
+} from './modules/docker-installer'
+import {
   applyRegistryConfig,
   changeDataRoot,
   migrateDataRootCommand,
@@ -971,6 +978,27 @@ function createWindow(): void {
           `[smoke] ${ipcHandlers.has('docker:registry-login') && ipcHandlers.has('docker:registry-push') ? 'PASS' : 'FAIL'} 仓库 IPC 已注册`
         )
 
+        // 一键安装：架构归一 + 内置包路径 + IPC 注册（不碰真机、不上传大包）
+        const archX64 = normalizeArch('x86_64') === 'x64'
+        const archArm = normalizeArch('aarch64') === 'arm64'
+        const archArmhf = normalizeArch('armv7l') === 'armhf' && normalizeArch('armv8l') === 'armhf'
+        const archBad = normalizeArch('mips') === 'unknown'
+        console.log(
+          `[smoke] ${archX64 && archArm && archArmhf && archBad ? 'PASS' : 'FAIL'} 安装架构归一 x64/arm64/armhf/unknown`
+        )
+        const binRoot = bundledBinDir()
+        const x64Dir = bundleArchDir('x64')
+        const armDir = bundleArchDir('arm64')
+        const armhfDir = bundleArchDir('armhf')
+        // 光比字符串不够：曾经 dev 态 __dirname 多跳了一级，路径"看着对"但目录不存在
+        const bundleHere = fs.existsSync(path.join(binRoot, 'manifest.json'))
+        console.log(
+          `[smoke] ${x64Dir.startsWith(binRoot) && armDir.startsWith(binRoot) && armhfDir.startsWith(binRoot) && x64Dir !== armDir && bundleHere ? 'PASS' : 'FAIL'} 内置包路径解析 ${binRoot}`
+        )
+        console.log(
+          `[smoke] ${ipcHandlers.has('docker:install-probe') && ipcHandlers.has('docker:install') ? 'PASS' : 'FAIL'} 一键安装 IPC 已注册`
+        )
+
         // daemon.json 仓库配置：地址校验 + 写回命令形态（不碰真机）
         const mirrorOk = validateMirror('https://docker.1ms.run').ok
         const mirrorBad =
@@ -1047,6 +1075,47 @@ function createWindow(): void {
 
         await clickSeg('容器')
         await wait(3000)
+
+        /**
+         * 没装 docker 的机器：页签常驻，内容区是安装引导。
+         * 这条分支单独断言 + 截图，否则「新机器能不能直接用」永远只靠手点。
+         */
+        const guide = (await js(`(() => {
+          const el = document.querySelector('.dk-install')
+          if (!el) return null
+          const btn = [...el.querySelectorAll('button')].find((b) => b.textContent.includes('一键安装'))
+          return {
+            title: el.querySelector('h3')?.textContent.trim() || '',
+            hasInstallBtn: !!btn,
+            facts: [...el.querySelectorAll('.di-facts span')].map((s) => s.textContent.trim())
+          }
+        })()`)) as { title: string; hasInstallBtn: boolean; facts: string[] } | null
+        if (guide) {
+          console.log(
+            `[smoke] ${guide.title.includes('还没有安装 Docker') && guide.hasInstallBtn ? 'PASS' : 'FAIL'} 未装引擎时「容器」页显示安装引导 ${JSON.stringify(guide)}`
+          )
+          await shot('docker-install-guide.png')
+          // 引导页上的按钮必须真的能开弹窗；开了再关，别在冒烟里真往人家机器上装东西
+          const opened = (await js(`(() => {
+            const b = [...document.querySelectorAll('.dk-install button')].find((x) => x.textContent.includes('一键安装'))
+            if (!b) return 'no-btn'
+            b.click()
+            return 'ok'
+          })()`)) as string
+          await wait(1200)
+          const dlgTitle = (await js(
+            `document.querySelector('.install-dialog .el-dialog__title')?.textContent.trim() || ''`
+          )) as string
+          console.log(
+            `[smoke] ${opened === 'ok' && dlgTitle ? 'PASS' : 'FAIL'} 安装引导能拉起安装向导 ${JSON.stringify({ opened, dlgTitle })}`
+          )
+          await shot('docker-install-guide-dialog.png')
+          await js(`document.querySelector('.install-dialog .el-dialog__headerbtn')?.click(); 1`)
+          await wait(600)
+          console.log('[smoke] 未装 docker：安装引导断言完成，跳过容器/镜像用例')
+          finish()
+          return
+        }
 
         /**
          * 容器表是最容易在窄窗口下露馅的地方：列宽一旦写死，合计超过容器宽度，
@@ -1602,6 +1671,8 @@ function createWindow(): void {
             busy: document.querySelectorAll('.op-export.busy').length
           }))()`)) as { badge: string; busy: number }
           concurrent = { during, after, peak: fakePeak }
+          // 交付截图：两个导出 + 两个导入同时在跑，角标与行内忙碌态都在
+          await shot('thshell-docker-images-busy.png')
           // 无论断言如何都要恢复，否则后续冒烟会拿到假的文件对话框
           patchIpc('dialog:pickSave', savedIpc.pickSave!)
           patchIpc('dialog:pickFiles', savedIpc.pickFiles!)
@@ -1619,6 +1690,25 @@ function createWindow(): void {
         await clickSeg('概览')
         await wait(2200)
         await shot('thshell-docker-overview.png')
+
+        // 仓库配置弹窗：daemon.json 的 registry-mirrors / insecure-registries 编辑器
+        // 顺手留一张图给交付页用（只开不保存，不碰远端 daemon.json）
+        const regDlgOpened = (await js(
+          `(() => { const b = document.querySelector('.registry-config .kv-act'); if (!b) return 'no-btn'; b.click(); return 'ok' })()`
+        )) as string
+        await wait(900)
+        const regDlg = (await js(`(() => {
+          const d = document.querySelector('.registry-dialog')
+          if (!d) return null
+          const t = (d.textContent || '').replace(/\\s+/g, ' ')
+          return { mirrors: t.includes('registry-mirrors'), insecure: t.includes('insecure-registries') }
+        })()`)) as { mirrors: boolean; insecure: boolean } | null
+        console.log(
+          `[smoke] ${regDlgOpened === 'ok' && regDlg && regDlg.mirrors && regDlg.insecure ? 'PASS' : 'FAIL'} 仓库配置弹窗含镜像加速与不安全仓库 ${JSON.stringify({ regDlgOpened, regDlg })}`
+        )
+        await shot('thshell-docker-registry.png')
+        await js(`document.querySelector('.registry-dialog .el-dialog__headerbtn')?.click()`)
+        await wait(600)
 
         // data-root 入口：只验证弹窗能打开，绝不在冒烟里真改服务配置
         const drOpened = await js(
@@ -1659,6 +1749,41 @@ function createWindow(): void {
           `[smoke] ${regOpened === 'ok' && !!regDialog?.title && regDialog.mirror && regDialog.insecure ? 'PASS' : 'FAIL'} 概览仓库配置入口（数据目录下一行） ${JSON.stringify(regDialog)}`
         )
         await js(`document.querySelector('.registry-dialog .el-dialog__headerbtn')?.click()`)
+        await wait(400)
+
+        // 安装/重装入口：概览「安装状态」行的按钮能打开向导（只读预检，不真装）
+        const installEntry = (await js(
+          `(() => { const row = document.querySelector('.ov-grid .kv.install-row'); if (!row || !row.textContent.includes('安装状态')) return { open: 'no-row' }; const b = row.querySelector('.kv-act'); if (!b) return { open: 'no-btn' }; const label = b.textContent.trim(); b.click(); return { open: 'ok', label } })()`
+        )) as { open: string; label?: string }
+        // 标题里的「重装」要等远端预检回来才知道，别用固定 700ms 猜
+        let probed = false
+        for (let i = 0; i < 24; i++) {
+          probed = (await js(
+            `(() => { const d = document.querySelector('.install-dialog'); if (!d) return false; const t = d.textContent; return t.includes('环境预检') || t.includes('无法安装') })()`
+          )) as boolean
+          if (probed) break
+          await wait(250)
+        }
+        const installDlg = (await js(`(() => {
+          const d = document.querySelector('.install-dialog')
+          if (!d) return null
+          const t = d.textContent
+          const head = d.querySelector('.el-dialog__title')?.textContent.trim() || ''
+          return {
+            head,
+            replace: head.includes('重装'),
+            check: t.includes('环境预检') || t.includes('正在检查'),
+            buttons: [...d.querySelectorAll('.el-dialog__footer .el-button')].map((x) => x.textContent.trim())
+          }
+        })()`)) as { head: string; replace: boolean; check: boolean; buttons: string[] } | null
+        // 能走到这里说明机器上已经有 Docker（没装的话前面引导分支就结束了），
+        // 所以按钮必须是「重装」、向导标题和主按钮也必须跟着改口
+        const labelOk = installEntry.open === 'ok' && installEntry.label === '重装'
+        console.log(
+          `[smoke] ${labelOk && installDlg?.replace && installDlg.check && installDlg.buttons.includes('开始重装') ? 'PASS' : 'FAIL'} 已装引擎时入口是「重装」且向导同步改口 ${JSON.stringify({ entry: installEntry, dlg: installDlg })}`
+        )
+        await shot('docker-install-dialog.png')
+        await js(`document.querySelector('.install-dialog .el-dialog__headerbtn')?.click()`)
         await wait(400)
 
         /**
@@ -9843,6 +9968,19 @@ function registerIpc(): void {
       safeSend('docker:registry-config-step', { sessionId, step, message })
     )
   )
+  register('docker:install-probe', (sessionId: string) => probeInstall(dock(sessionId)))
+  register('docker:install', async (sessionId: string, allowReplace?: boolean) => {
+    const sftp = await ssh.getSftp(sessionId)
+    return installDocker(
+      dock(sessionId),
+      (localPath, remotePath, transferId) =>
+        uploadLocal(sftp, localPath, remotePath, emitProgress, sessionId, transferId).then(
+          () => undefined
+        ),
+      (step, message) => safeSend('docker:install-step', { sessionId, step, message }),
+      { allowReplace: allowReplace === true }
+    )
+  })
   register('docker:containers', (sessionId: string) => dockerContainers(dock(sessionId)))
   register('docker:container-action', (sessionId: string, id: string, action: any, force?: boolean) =>
     dockerContainerAction(dock(sessionId), id, action, force)

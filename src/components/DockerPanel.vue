@@ -18,6 +18,7 @@ import {
 import OpIcon from './OpIcon.vue'
 import DataRootDialog from './DataRootDialog.vue'
 import RegistryDialog from './RegistryDialog.vue'
+import InstallDockerDialog from './InstallDockerDialog.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { Tab } from '../stores/app'
 import { cleanError } from '../stores/app'
@@ -54,9 +55,25 @@ const busy = ref('')
 const error = ref('')
 const loadedAt = ref(0)
 
+/**
+ * 引擎状态：页签常驻，所以先分清「没装」「装了但连不上」「正常」三种。
+ * absent 时整页换成安装引导，不走任何 docker 命令 —— 否则每条命令都回一句
+ * command not found，用户看到的是一屏红字而不是「你可以点这里装」。
+ */
+const engineState = ref<'unknown' | 'ready' | 'absent' | 'failed'>('unknown')
+const installedVersion = ref('')
+/**
+ * 「装没装」以客户端二进制为准：daemon 挂了（serverVersion 拿不到）时机器上仍然是有 Docker 的，
+ * 这种情况按钮该是「重装」而不是「安装」—— 否则点进去看到的是覆盖选项，和按钮文案对不上。
+ */
+const engineInstalled = computed(
+  () => !!(overview.value?.info.serverVersion || installedVersion.value)
+)
+
 const overview = ref<DockerOverview | null>(null)
 const dataRootVisible = ref(false)
 const registryVisible = ref(false)
+const installVisible = ref(false)
 // 概览里只显示摘要，配置详情由对话框读取；读不到时安安静静显示「未读取」，不打扰用户
 const registryCfg = ref<DockerRegistryConfig | null>(null)
 const registrySummary = computed(() => {
@@ -115,18 +132,46 @@ async function onRegistryChanged() {
   }
 }
 
+/**
+ * 探测一次引擎。返回 true 表示后续可以跑 docker 命令。
+ * 注意 available=false 有两种含义：确实没装（error 为空）、探测本身失败（抛异常）。
+ * 前者要给安装引导，后者要给「重试」，别混成一类。
+ */
+async function probeEngine(): Promise<boolean> {
+  const sid = sessionId()
+  if (!sid) return false
+  try {
+    const p = await window.api.docker.probe(sid)
+    installedVersion.value = p.version.replace(/^Docker version\s*/i, '').split(',')[0].trim()
+    if (!p.available) {
+      engineState.value = 'absent'
+      return false
+    }
+    engineState.value = 'ready'
+    return true
+  } catch (err) {
+    engineState.value = 'failed'
+    error.value = cleanError(err)
+    return false
+  }
+}
+
 async function loadAll(quiet = false) {
   const sid = sessionId()
   if (!sid) return
   if (!quiet) loading.value = true
   error.value = ''
   try {
+    // 先认引擎：没装就停在安装引导，不去执行必然失败的那一串命令
+    if (!(await probeEngine())) return
     overview.value = await window.api.docker.overview(sid)
     containers.value = await window.api.docker.containers(sid)
     void loadRegistryConfig()
     loadedAt.value = Date.now()
     // 其余子页按需加载，别在打开页面时就跑 5 条命令
     await loadSub(sub.value, true)
+    // 装完引擎后页签没切走也要开始轮询：上面那次 startTimer 因 absent 被挡掉了
+    if (props.tab.view === 'docker') startTimer()
   } catch (err) {
     error.value = cleanError(err)
     if (!quiet) ElMessage.error(error.value)
@@ -137,7 +182,7 @@ async function loadAll(quiet = false) {
 
 async function loadSub(key: TabKey, force = false) {
   const sid = sessionId()
-  if (!sid) return
+  if (!sid || engineState.value !== 'ready') return
   try {
     if (key === 'containers') {
       containers.value = await window.api.docker.containers(sid)
@@ -162,7 +207,7 @@ async function loadSub(key: TabKey, force = false) {
 /** 轮询只刷当前子页，5 秒一次；概览的 df 计算较重，不跟着刷 */
 function startTimer() {
   stopTimer()
-  if (!autoRefresh.value) return
+  if (!autoRefresh.value || engineState.value !== 'ready') return
   timer = window.setInterval(() => {
     if (props.tab.view !== 'docker' || busy.value || logVisible.value) return
     if (sub.value === 'overview') return
@@ -1098,16 +1143,52 @@ async function prune(target: 'container' | 'image' | 'volume' | 'builder' | 'all
 
 function reload() {
   keyword.value = ''
+  // 不在这里把 engineState 打回 unknown：万一还是没装，页面会闪一下空表格再回来。
+  // probeEngine 自己会重新判定。
   void loadAll()
 }
 </script>
 
 <template>
   <div class="dk">
-    <!-- 顶部条：docker 版本 + 容器/镜像计数 + 刷新 -->
-    <div class="dk-bar">
-      <span class="engine mono" :title="overview?.info.serverVersion || ''">
-        Docker {{ overview?.info.serverVersion || '—' }}
+    <!-- 没装 Docker：整页换成安装引导。这台机器上此刻最该做的就是装引擎，
+         摆一排「0 容器 / 0 镜像」的空表格反而像页面坏了。 -->
+    <div v-if="engineState === 'absent'" class="dk-install">
+      <div class="di-card">
+        <div class="di-icon"><el-icon><Box /></el-icon></div>
+        <h3>这台服务器还没有安装 Docker</h3>
+        <p class="di-sub">
+          内置 Docker 27.5.1 与 Compose v2.39.4 离线包，上传后自动装好并交给 systemd 托管，
+          <b>服务器不需要连外网</b>。
+        </p>
+        <div class="di-facts">
+          <span>离线包直传</span>
+          <span>自动配置服务</span>
+          <span>失败自动回滚</span>
+        </div>
+        <div class="di-acts">
+          <el-button
+            type="primary"
+            :icon="Download"
+            :disabled="!sessionId()"
+            @click="installVisible = true"
+          >
+            一键安装 Docker
+          </el-button>
+          <el-button text :loading="loading" @click="reload">重新检测</el-button>
+        </div>
+        <p class="di-hint">
+          已经用 yum / apt 装过？点「重新检测」刷新。安装前会先做一轮环境预检，
+          内核、架构、权限、磁盘不满足会直接说明原因，不会装一半停下。
+        </p>
+      </div>
+    </div>
+
+    <template v-else>
+      <!-- 顶部条：docker 版本 + 容器/镜像计数 + 刷新 -->
+      <div class="dk-bar">
+      <span class="engine mono" :title="overview?.info.serverVersion || installedVersion || ''">
+        Docker {{ overview?.info.serverVersion || installedVersion || '—' }}
       </span>
       <span class="chip on"><i />{{ runningCount }} 运行</span>
       <span v-if="pausedCount" class="chip warn">{{ pausedCount }} 暂停</span>
@@ -1179,6 +1260,16 @@ function reload() {
       <el-icon><InfoFilled /></el-icon>
       <span class="mono">{{ error }}</span>
       <el-button text size="small" @click="reload">重试</el-button>
+      <el-button
+        v-if="sessionId()"
+        text
+        size="small"
+        type="primary"
+        class="install-entry"
+        @click="installVisible = true"
+      >
+        {{ engineInstalled ? '重装 Docker' : '一键安装 Docker' }}
+      </el-button>
     </div>
 
     <div class="dk-body" :class="sub">
@@ -1370,6 +1461,21 @@ function reload() {
         <div class="ov-grid">
           <section class="block">
             <h4><el-icon><InfoFilled /></el-icon>引擎</h4>
+            <div class="kv install-row">
+              <span class="k">安装状态</span>
+              <span class="v">
+                {{ engineInstalled ? `已安装 ${overview?.info.serverVersion || installedVersion}` : '未检测到 Docker' }}
+              </span>
+              <el-tooltip
+                :content="engineInstalled ? '替换为内置版本，数据目录 /var/lib/docker 保留' : '安装内置的 Docker 与 Compose'"
+                :show-after="400"
+                placement="left"
+              >
+                <button class="kv-act" :disabled="!sessionId()" @click="installVisible = true">
+                  {{ engineInstalled ? '重装' : '安装' }}
+                </button>
+              </el-tooltip>
+            </div>
             <div class="kv"><span class="k">主机</span><span class="v mono">{{ overview?.info.name || '—' }}</span></div>
             <div class="kv"><span class="k">版本</span><span class="v mono">{{ overview?.info.serverVersion || '—' }}</span></div>
             <div class="kv"><span class="k">系统</span><span class="v">{{ overview?.info.operatingSystem || '—' }}</span></div>
@@ -1516,6 +1622,8 @@ function reload() {
       </template>
     </el-dialog>
 
+    </template>
+
     <DataRootDialog
       v-model="dataRootVisible"
       :session-id="sessionId()"
@@ -1523,6 +1631,11 @@ function reload() {
       @changed="reload"
     />
     <RegistryDialog v-model="registryVisible" :session-id="sessionId()" @changed="onRegistryChanged" />
+    <InstallDockerDialog
+      v-model="installVisible"
+      :session-id="sessionId()"
+      @changed="reload"
+    />
   </div>
 </template>
 
@@ -1534,6 +1647,86 @@ function reload() {
   flex-direction: column;
   min-height: 0;
   background: var(--bg-base);
+}
+
+/* 未安装引擎时的整页引导：居中一张卡，不摆空表格 */
+.dk-install {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  overflow: auto;
+}
+
+.di-card {
+  width: min(520px, 100%);
+  padding: 30px 30px 24px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  text-align: center;
+}
+
+.di-icon {
+  width: 46px;
+  height: 46px;
+  margin: 0 auto 14px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-size: 23px;
+}
+
+.di-card h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.di-sub {
+  margin: 0 0 16px;
+  font-size: 12.5px;
+  line-height: 1.85;
+  color: var(--text-2);
+}
+
+.di-sub b { color: var(--text-1); font-weight: 600; }
+
+.di-facts {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 20px;
+}
+
+.di-facts span {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.di-acts {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.di-hint {
+  margin: 18px 0 0;
+  padding-top: 14px;
+  border-top: 1px dashed var(--border);
+  font-size: 11px;
+  line-height: 1.8;
+  color: var(--text-3);
+  text-align: left;
 }
 
 .dk-bar {
@@ -2125,6 +2318,13 @@ function reload() {
 .kv-act:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+.install-entry {
+  margin-left: auto;
+  font-weight: 600;
+}
+.install-row .v {
+  color: var(--accent);
 }
 
 .kv.block {

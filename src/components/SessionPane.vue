@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive } from 'vue'
 import {
   Box,
   Cpu,
@@ -44,28 +44,10 @@ const views: { key: ViewKind; label: string; icon: typeof Monitor }[] = [
 const shownViews = computed(() => (isLocal.value ? views.slice(0, 1) : views))
 
 /**
- * 「容器」页签只在远程机器装了 docker 时才出现。
- * 探测失败（老 OpenSSH 拒绝、Windows 主机没有 docker）就当没有，不把死页签摆在那里。
+ * 「容器」页签常驻：没装 docker 时那一页不是死页，而是一张安装引导 ——
+ * 有人拿一台新机器过来，第一件事就是装引擎，不能让他先去别处找入口。
+ * 探测放在面板内部做，页签本身不做门禁，省一次建连时的额外往返。
  */
-const hasDocker = ref(false)
-watch(
-  () => props.tab.sessionId,
-  async (sessionId) => {
-    if (!sessionId || isLocal.value) {
-      hasDocker.value = false
-      return
-    }
-    try {
-      const probe = await window.api.docker.probe(sessionId)
-      hasDocker.value = probe.available
-      // 装了 docker 但 daemon 不可用时也要能看到这一页 —— 那里的报错才是运维要的信息
-      if (!probe.available && props.tab.view === 'docker') props.tab.view = 'terminal'
-    } catch {
-      hasDocker.value = false
-    }
-  },
-  { immediate: true }
-)
 
 /**
  * 本地终端退出后仍然保留 xterm：屏幕上还有刚才的输出可以翻，
@@ -111,7 +93,6 @@ function spinning(kind: ViewKind): boolean {
           {{ view.label }}
         </button>
         <button
-          v-if="hasDocker"
           class="seg-btn"
           :class="{ active: tab.view === 'docker' }"
           :disabled="!live"
@@ -163,7 +144,7 @@ function spinning(kind: ViewKind): boolean {
           <ProcessPanel v-show="tab.view === 'procs'" :tab="tab" />
           <SystemPanel v-show="tab.view === 'system'" :tab="tab" />
           <ServicePanel v-show="tab.view === 'services'" :tab="tab" />
-          <DockerPanel v-if="hasDocker" v-show="tab.view === 'docker'" :tab="tab" />
+          <DockerPanel v-show="tab.view === 'docker'" :tab="tab" />
         </template>
       </template>
 

@@ -1,6 +1,6 @@
 {
   "name": "thshell",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "private": true,
   "description": "ThShell - Electron 远程终端与文件管理工具",
   "author": "张萌",
@@ -12,6 +12,7 @@
     "build": "node scripts/build.mjs",
     "preview": "vite preview",
     "icons": "node scripts/make-icons.mjs",
+    "fetch:docker-bin": "node scripts/fetch-docker-bin.mjs",
     "verify": "node scripts/verify.mjs",
     "test:transfer": "node scripts/transfer-e2e.mjs",
     "dist": "node scripts/dist.mjs",

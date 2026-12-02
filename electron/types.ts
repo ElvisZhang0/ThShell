@@ -843,6 +843,50 @@ export interface DockerDataRootStep {
   message: string
 }
 
+/** 一键安装 Docker 前的只读预检结果 */
+export interface DockerInstallProbe {
+  /** 目标架构，决定用哪套内置包 */
+  arch: 'x64' | 'arm64' | 'armhf' | 'unknown'
+  archLabel: string
+  kernel: string
+  os: string
+  /** 内核是否满足最低要求（3.10） */
+  kernelOk: boolean
+  /** 当前账号是 root 或有免密 sudo */
+  privileged: boolean
+  /** /usr 或 / 的剩余空间（字节） */
+  freeBytes: number
+  spaceOk: boolean
+  /** 已装 Docker 的版本号，空串表示未装 */
+  installedVersion: string
+  /** 是否已安装 Docker（含残留命令） */
+  installed: boolean
+  /** 旧 Docker 是怎么装上去的：包管理器装的 vs 静态二进制，覆盖时的处理不一样 */
+  installedKind: 'rpm' | 'deb' | 'static' | 'none'
+  /** 旧引擎当前是否在跑（决定回滚时要不要把它重新拉起来） */
+  installedActive: boolean
+  /** 旧引擎是否设了开机自启 */
+  installedEnabled: boolean
+  /** 旧版本比内置版本高：覆盖等于降级，Docker 官方不支持 */
+  installedNewer: boolean
+  /** 内置的 Docker 版本，给界面显示"装哪个" */
+  bundledVersion: string
+  /** 内置包是否齐全 */
+  bundleReady: boolean
+  bundleArch: string
+  /** 阻断安装的原因列表；为空表示可以装 */
+  blockers: string[]
+  /** 非阻断提醒，如缺 iptables */
+  warnings: string[]
+}
+
+/** 安装过程的逐步骤回执 */
+export interface DockerInstallStep {
+  sessionId: string
+  step: string
+  message: string
+}
+
 export interface DockerNetwork {
   id: string
   name: string
@@ -1074,6 +1118,11 @@ export interface ThShellApi {
       req: DockerRegistryConfigRequest
     ) => Promise<ConfigResult>
     onRegistryConfigStep: (cb: (payload: DockerRegistryConfigStep) => void) => () => void
+    /** 只读预检：内核/架构/权限/空间/是否已装，返回能否安装 */
+    installProbe: (sessionId: string) => Promise<DockerInstallProbe>
+    /** 安装；已装旧版时必须显式传 allowReplace=true 才覆盖 */
+    installDocker: (sessionId: string, allowReplace?: boolean) => Promise<ConfigResult>
+    onInstallStep: (cb: (payload: DockerInstallStep) => void) => () => void
     containers: (sessionId: string) => Promise<DockerContainer[]>
     containerAction: (
       sessionId: string,

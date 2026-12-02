@@ -187,6 +187,26 @@ if (!target) {
 say(`1/3 编译（目标：${target.label}）…`)
 run(process.execPath, ['scripts/build.mjs'])
 
+// 内置 Docker 离线包不在 git 里。缺了就停在这里 —— 让它打出一个"界面有按钮、
+// 点下去提示内置包缺失"的包，比直接报错更难查。
+{
+  const binRoot = path.join(root, 'resources', 'docker-bin')
+  const need = [
+    'x64/docker.tgz',
+    'x64/docker-compose',
+    'arm64/docker.tgz',
+    'arm64/docker-compose',
+    'armhf/docker.tgz',
+    'armhf/docker-compose'
+  ]
+  const missing = need.filter((rel) => !fs.existsSync(path.join(binRoot, rel)))
+  if (missing.length) {
+    console.error(`[dist] 缺 Docker 离线安装包：${missing.join('、')}`)
+    console.error('[dist] 先跑 `pnpm fetch:docker-bin` 再打包')
+    process.exit(1)
+  }
+}
+
 say('2/3 清理旧产物…')
 killRunningApp()
 

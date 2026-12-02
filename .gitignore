@@ -56,3 +56,13 @@ desktop.ini
 
 # ---------- 杂项 ----------
 coverage/
+
+# ---------- Docker 离线安装包 ----------
+# 六个二进制约 440MB，仓库里只留 manifest.json（版本 + sha256 + 大小）。
+# 出包前跑 `pnpm fetch:docker-bin` 拉取，CI 打包任务里也会跑一次。
+resources/docker-bin/*/docker.tgz
+resources/docker-bin/*/docker-compose
+resources/docker-bin/*/*.part
+
+# 真机验证时临时编译出来的模块
+.tmp-installer/

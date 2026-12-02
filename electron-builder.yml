@@ -21,10 +21,20 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - resources/**/*
+  # Docker 离线安装包约 300MB：放 asar 里会撑大主包、拖慢每次启动，走 extraResources 原样放外面
+  - '!resources/docker-bin/**'
   # cpu-features 是可选的加密加速绑定，没编译出来 ssh2 会回退纯 JS，不必塞进包
   - '!**/node_modules/cpu-features/**'
   # node-pty 的 pdb 是调试符号，一个 6MB，两个就 12MB，运行完全用不到
   - '!**/node_modules/node-pty/**/*.pdb'
+
+# 内置 Docker/Compose 离线包：原样放到 resources/docker-bin，不进 asar。
+# 路径解析见 electron/modules/docker-installer.ts 的 bundledBinDir()。
+extraResources:
+  - from: resources/docker-bin
+    to: docker-bin
+    filter:
+      - '**/*'
 
 # 原生模块的 .node / .dll 必须留在 asar 外面，asar 里的动态库 dlopen 不了。
 # node-pty 尤其要注意：除了 pty.node，Windows 上还要 conpty.dll、OpenConsole.exe、

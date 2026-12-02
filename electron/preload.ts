@@ -4,6 +4,7 @@ import type {
   ConfigResult,
   DockerDataRootRequest,
   DockerDataRootStep,
+  DockerInstallStep,
   DockerRegistryConfigStep,
   DockerLogEvent,
   DockerLogState,
@@ -201,6 +202,10 @@ const api: ThShellApi = {
       ipcRenderer.invoke('docker:registry-config-apply', sessionId, req),
     onRegistryConfigStep: (cb) =>
       subscribe<DockerRegistryConfigStep>('docker:registry-config-step', cb),
+    installProbe: (sessionId: string) => ipcRenderer.invoke('docker:install-probe', sessionId),
+    installDocker: (sessionId: string, allowReplace?: boolean) =>
+      ipcRenderer.invoke('docker:install', sessionId, allowReplace),
+    onInstallStep: (cb) => subscribe<DockerInstallStep>('docker:install-step', cb),
     containers: (sessionId: string) => ipcRenderer.invoke('docker:containers', sessionId),
     containerAction: (
       sessionId: string,

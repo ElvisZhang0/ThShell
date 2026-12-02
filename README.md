@@ -25,6 +25,7 @@
 | 文件剪贴板 | 复制 / 剪切 / 粘贴，四种组合都支持（本地↔本地、远程↔远程、本地上传、远程下载）；同栏走服务端 `cp`/`mv` 不走网络，剪切后源条目淡显 |
 | 传输记录 | 窗口底部一条**可收起**的传输面板：在传的显示进度/速度/剩余时间，传完的留一条记录，写着**文件名、大小、时间、结果，以及「从哪个目录 → 到哪个目录」的完整路径**；记录落盘保存（最多 200 条），重启还在，可一键清空 |
 | 传输控制 | 进行中的任务可以**暂停 / 继续 / 取消**；大文件支持**断点续传**（半成品写 `<目标>.part`，中断后再传自动从它的末尾接着走，不用重头来） |
+| 容器 | 「容器」页签**常驻**（服务器没装 Docker 也在，不再藏起来）：列镜像 / 容器 / 卷，启停、查看日志、进终端。**没装 Docker 时页内直接给一张引导卡**，点「一键安装」按内置离线包装 —— Docker 27.5.1 + Compose v2.39.4，覆盖 x86_64 / aarch64 / armv7l 三种架构，全程不用连外网；预检会先看架构、权限、systemd、端口占用、存储驱动（实测 overlay2 可用性，不可用才退 vfs）。已装旧版（apt / yum / 静态包都算）会先给一行「覆盖安装 / 不安装」让用户选，覆盖前把旧二进制备份到 `/usr/local/bin/.thshell-prev`，失败自动回滚。已装可用时按钮文案变成「重装」 |
 | 监控 | CPU / 内存 / 根分区 / 网络 实时曲线，负载、进程数、运行时长、Swap |
 | 主题 | 深色 / 浅色一键切换，界面与终端配色同步，设置里点取消会回滚 |
 | 安全 | 密码用 Electron `safeStorage`（Windows DPAPI）加密落盘，销毁时清空会话 |
@@ -40,8 +41,17 @@ pnpm dev          # 开发模式（Vite HMR + Electron）
 
 ```bash
 pnpm build        # 类型检查 + 渲染层/主进程构建
+pnpm fetch:docker-bin   # 拉取 Docker / Compose 离线安装包（约 440MB，不进仓库）
 pnpm dist         # 构建并用 electron-builder 出安装包（release/）
 ```
+
+> 内置的六个 Docker 二进制不打进 git，仓库里只有 `resources/docker-bin/manifest.json`
+> （版本 + sha256 + 大小），覆盖 x86_64 / aarch64 / armv7l 三种架构。没跑过
+> `pnpm fetch:docker-bin` 就打包，包里会缺"一键安装 Docker"所需的离线包，界面照常但
+> 安装功能不可用。CI 的打包任务已经带这一步。
+>
+> ppc64le、s390x、龙芯（loong64）没有可用的官方静态包，这几种架构上预检会直接给出
+> 「改用发行版仓库安装」的提示，不提供一键安装。
 
 > **Windows 提示**：如果终端里存在 `ELECTRON_RUN_AS_NODE=1` 环境变量（部分 IDE / 工具链会注入），
 > Electron 会退化成纯 Node 进程并报 `Cannot read properties of undefined (reading 'getPath')`。

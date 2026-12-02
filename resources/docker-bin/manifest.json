@@ -1,0 +1,29 @@
+{
+  "version": "docker-27.5.1 / compose-2.39.4",
+  "files": {
+    "x64/docker.tgz": {
+      "size": 76186310,
+      "sha256": "4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640"
+    },
+    "x64/docker-compose": {
+      "size": 76361386,
+      "sha256": "7af95166a730b87e172d4fc9aefea8725d3c6c7327d59149267b452114ddb7d4"
+    },
+    "arm64/docker.tgz": {
+      "size": 70324483,
+      "sha256": "e6b53725a73763ab3f988c73f8772eaed429754c1a579db5ff11f21990fd1817"
+    },
+    "arm64/docker-compose": {
+      "size": 73455409,
+      "sha256": "49082844b87f03cdcd5f5bbef1ba8c9c897b7a2dfb80cea18d61ec8ca6117e0c"
+    },
+    "armhf/docker.tgz": {
+      "size": 69439286,
+      "sha256": "d1aac79d0ea25ab2d7bac56398959d70b4a3c34b90db91842c841f0d7faf36c3"
+    },
+    "armhf/docker-compose": {
+      "size": 71622750,
+      "sha256": "c0d6fe1d2e1e3e8490804ef092793f3c0368c4458d0fcb86a7df8670a9d8ae78"
+    }
+  }
+}
