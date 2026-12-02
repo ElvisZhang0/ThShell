@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { Expand, Fold, InfoFilled, Monitor, Plus, Setting, Upload } from '@element-plus/icons-vue'
+import {
+  Expand,
+  Fold,
+  InfoFilled,
+  Monitor,
+  Plus,
+  Present,
+  Setting,
+  Upload
+} from '@element-plus/icons-vue'
 import { computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useAppStore, cleanError } from '../stores/app'
@@ -14,6 +23,7 @@ const emit = defineEmits<{
   (e: 'open-settings'): void
   (e: 'toggle-sidebar'): void
   (e: 'open-about'): void
+  (e: 'open-donate'): void
   (e: 'open-help'): void
   (e: 'open-update'): void
 }>()
@@ -134,6 +144,15 @@ async function importConfig() {
         <!-- 发版提示：不弹窗，只在图标右上角点一个点 -->
         <span v-if="hasUpdate" class="about-dot" />
       </div>
+
+      <!-- 打赏紧跟在关于后面：都是"和作者/应用本身"有关的入口，和设置那类操作分开 -->
+      <el-button
+        size="small"
+        :icon="Present"
+        circle
+        title="打赏 · 支持作者"
+        @click="emit('open-donate')"
+      />
     </div>
   </header>
 </template>

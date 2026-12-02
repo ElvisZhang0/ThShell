@@ -162,6 +162,8 @@ export interface AppConfig {
   groups: ServerGroup[]
   servers: ServerConfig[]
   settings: AppSettings
+  /** 镜像仓库源；老配置没有这个字段，读取时按空数组处理 */
+  registries?: DockerRegistry[]
 }
 
 export type SessionStatus = 'connecting' | 'connected' | 'closed' | 'error'
@@ -787,6 +789,60 @@ export interface DockerImage {
   digest: string
 }
 
+/**
+ * 镜像仓库源（私有 Harbor / ACR / Docker Hub 等）。
+ *
+ * 存在本地配置里、密码用 safeStorage 加密；真正 login 发生在使用它的那台
+ * 远端服务器的 Docker 上（凭证写进远端 ~/.docker/config.json），不在本地
+ * 保存 Docker 登录态。这样多台服务器共用同一份源配置，互不串台。
+ */
+export interface DockerRegistry {
+  id: string
+  /** 界面上显示的别名，如「内网 Harbor」 */
+  name: string
+  /** registry 地址，如 harbor.example.com:5000；不带协议、不带路径 */
+  host: string
+  username?: string
+  /** 明文密码只在内存里；落盘由 ConfigStore 加密 */
+  password?: string
+  /** 拉取/推送默认选中的源 */
+  isDefault?: boolean
+  createdAt: number
+}
+
+/** daemon.json 里的仓库配置：镜像加速器 + 允许 HTTP 的私有仓库白名单 */
+export interface DockerRegistryConfig {
+  /** registry-mirrors，元素形如 https://docker.1ms.run */
+  mirrors: string[]
+  /** insecure-registries，元素形如 172.30.10.211:5000 */
+  insecure: string[]
+}
+
+/** 改 daemon.json 仓库配置的请求。restart 关掉就只写配置，不重启服务 */
+export interface DockerRegistryConfigRequest extends DockerRegistryConfig {
+  restart: boolean
+}
+
+/** 改 daemon.json 仓库配置的逐步骤回执 */
+export interface DockerRegistryConfigStep {
+  sessionId: string
+  step: string
+  message: string
+}
+
+/** 修改 Docker data-root 的请求：migrate 关掉就只改配置、不搬旧数据 */
+export interface DockerDataRootRequest {
+  newRoot: string
+  migrate: boolean
+}
+
+/** 改 data-root 的逐步回执，按 sessionId 过滤，避免多连接串台 */
+export interface DockerDataRootStep {
+  sessionId: string
+  step: string
+  message: string
+}
+
 export interface DockerNetwork {
   id: string
   name: string
@@ -947,6 +1003,13 @@ export interface ThShellApi {
   transfer: {
     list: () => Promise<TransferRecord[]>
     clear: () => Promise<TransferRecord[]>
+    /** 只删一条记录（右键菜单用）；本地文件不受影响 */
+    remove: (id: string) => Promise<TransferRecord[]>
+    /**
+     * 在资源管理器中定位这条下载记录的目标。
+     * 目录直接打开，文件选中；目标已不存在时报错，避免静默无反应。
+     */
+    reveal: (id: string) => Promise<void>
     /** 主进程写入一条新记录时回调，界面据此刷新列表 */
     onChanged: (cb: () => void) => () => void
     /**
@@ -985,7 +1048,8 @@ export interface ThShellApi {
     paste: (srcPaths: string[], destDir: string, mode: PasteMode) => Promise<PasteResult>
   }
   dialog: {
-    pickFiles: () => Promise<string[]>
+    /** filters 不传就是"所有文件"；导入镜像时只给 tar */
+    pickFiles: (filters?: { name: string; extensions: string[] }[]) => Promise<string[]>
     /** defaultPath 传当前目录，对话框会直接定位过去 */
     pickDir: (defaultPath?: string) => Promise<string | null>
     pickSave: (defaultName: string) => Promise<string | null>
@@ -993,10 +1057,23 @@ export interface ThShellApi {
   clipboard: {
     read: () => Promise<string>
     write: (text: string) => Promise<void>
+    /** 右键菜单里的「复制」被点击：渲染层拿当前选区写剪贴板并提示 */
+    onCopyRequest: (cb: () => void) => () => void
   }
   docker: {
     probe: (sessionId: string) => Promise<DockerProbe>
     overview: (sessionId: string) => Promise<DockerOverview>
+    /** 修改 data-root：备份配置 → 停服务 → 可选迁移 → 写配置 → 起服务 → 校验 */
+    dataRoot: (sessionId: string, req: DockerDataRootRequest) => Promise<ConfigResult>
+    onDataRootStep: (cb: (payload: DockerDataRootStep) => void) => () => void
+    /** 读 daemon.json 里的 registry-mirrors / insecure-registries */
+    registryConfigRead: (sessionId: string) => Promise<DockerRegistryConfig>
+    /** 改仓库地址：备份 → 合并写回 → 可选重启 Docker → 校验，失败回滚 */
+    registryConfigApply: (
+      sessionId: string,
+      req: DockerRegistryConfigRequest
+    ) => Promise<ConfigResult>
+    onRegistryConfigStep: (cb: (payload: DockerRegistryConfigStep) => void) => () => void
     containers: (sessionId: string) => Promise<DockerContainer[]>
     containerAction: (
       sessionId: string,
@@ -1014,6 +1091,19 @@ export interface ThShellApi {
     images: (sessionId: string) => Promise<DockerImage[]>
     pullImage: (sessionId: string, ref: string) => Promise<string>
     removeImage: (sessionId: string, ref: string, force?: boolean) => Promise<string>
+    /** 在目标服务器上 docker login 到某个已保存的仓库源；密码走 stdin */
+    registryLogin: (sessionId: string, registryId: string) => Promise<string>
+    /** tag 到本地源并推送到仓库；targetName 形如 team/app:v1 */
+    registryPush: (
+      sessionId: string,
+      ref: string,
+      registryId: string,
+      targetName: string
+    ) => Promise<string>
+    /** 导出 = docker save + SFTP 下载；入参是仓库:标签和本地保存路径 */
+    imageExport: (sessionId: string, ref: string, localPath: string) => Promise<string>
+    /** 导入 = SFTP 上传 + docker load；返回 docker 的输出摘要 */
+    imageImport: (sessionId: string, localPath: string) => Promise<string>
     networks: (sessionId: string) => Promise<DockerNetwork[]>
     volumes: (sessionId: string) => Promise<DockerVolume[]>
     removeNetwork: (sessionId: string, id: string) => Promise<string>

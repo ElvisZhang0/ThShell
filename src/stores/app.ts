@@ -70,7 +70,8 @@ const EMPTY_CONFIG: AppConfig = {
     // 空 = 用内置通道（GitHub 直连 + 国内镜像，主进程自己挑能通的）
     updateFeed: '',
     updateAutoCheck: true
-  }
+  },
+  registries: []
 }
 
 /** Electron 的 invoke 错误会带一长串前缀，剥掉只留人话 */
@@ -137,7 +138,9 @@ export const useAppStore = defineStore('app', {
             // 空 = 走内置的 GitHub 源；老配置没有这两个字段时补默认值
             updateFeed: s.updateFeed ?? '',
             updateAutoCheck: s.updateAutoCheck ?? true
-          }
+          },
+          // 老配置没有这个字段；漏掉会在下次 persist() 时把仓库源清空
+          registries: loaded.registries ?? []
         }
       } catch (err) {
         console.error('配置加载失败', err)
@@ -468,6 +471,14 @@ export const useAppStore = defineStore('app', {
         this.transferLog = await window.api.transfer.clear()
       } catch {
         /* 同上 */
+      }
+    },
+
+    async removeTransferLog(id: string) {
+      try {
+        this.transferLog = await window.api.transfer.remove(id)
+      } catch {
+        /* 同上：删记录失败不该影响传输本身 */
       }
     },
 

@@ -35,7 +35,7 @@ function clip(text: string, lines = 40): string {
  * 能不能写系统文件：root 直接来；否则要求免密 sudo（-n）。
  * 不要在远端弹密码提示 —— ssh exec 没有 tty，sudo 会一直挂着直到超时。
  */
-async function privileged(exec: ExecFn): Promise<{ ok: boolean; prefix: string; why: string }> {
+export async function privileged(exec: ExecFn): Promise<{ ok: boolean; prefix: string; why: string }> {
   const who = await exec('id -u 2>/dev/null')
   if (who.stdout.trim() === '0') return { ok: true, prefix: '', why: '' }
 

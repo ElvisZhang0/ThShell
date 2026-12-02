@@ -305,6 +305,85 @@ export async function dockerPullImage(exec: ExecFn, ref: string): Promise<string
   return lines.slice(-3).join('\n')
 }
 
+/* ---------------- 镜像仓库源 ---------------- */
+
+/**
+ * registry 地址白名单：域名/IP[:端口]，允许被误贴进来的 http(s):// 与结尾斜杠。
+ * 不放路径、查询串、空格 —— 这些都不该出现在 registry host 里，也是注入面。
+ */
+export function safeRegistryHost(host: string): string {
+  const h = host.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.:-]{1,253}$/.test(h)) {
+    throw new Error(`非法的仓库地址：${host}`)
+  }
+  return h
+}
+
+/** 仓库地址 + 镜像名；镜像名已经带了该前缀就不重复拼，避免 harbor.com/harbor.com/x */
+export function withRegistryHost(host: string, image: string): string {
+  const h = safeRegistryHost(host)
+  const clean = safeRef(image.trim())
+  const prefix = `${h}/`
+  return clean.startsWith(prefix) ? clean : `${prefix}${clean}`
+}
+
+/**
+ * docker login 不把密码拼进命令行（ps / shell history 都能看到），
+ * 用 --password-stdin，密码由主进程写进 exec 通道的 stdin。
+ */
+export function dockerLoginCommand(host: string, username?: string): string {
+  const h = safeRegistryHost(host)
+  return `docker login ${sh(h)}${username ? ` -u ${sh(username)}` : ''} --password-stdin`
+}
+
+export function dockerTagCommand(source: string, target: string): string {
+  return `docker tag ${sh(safeRef(source))} ${sh(safeRef(target))}`
+}
+
+export function dockerPushCommand(ref: string): string {
+  return `docker push ${sh(safeRef(ref))} 2>&1`
+}
+
+export function dockerLogoutCommand(host: string): string {
+  return `docker logout ${sh(safeRegistryHost(host))} 2>&1`
+}
+
+/**
+ * 镜像导入/导出：走 `docker save` / `docker load` 的 tar 包，而不是
+ * `docker export` / `docker import`（后者只导容器文件系统，会丢层和标签）。
+ *
+ * 不再落远程临时文件：save 的 stdout 直接当二进制流写本地，load 直接从 stdin 读。
+ * 这样小 /tmp 分区也能导大镜像，且没有失败后残留 tar 要清。
+ * 镜像名仍过 safeRef + sh 双保险，渲染层拿不到命令拼装入口。
+ */
+export function dockerImageSaveStreamCommand(ref: string): string {
+  // 绝对不能加 `2>&1`：stderr 一旦并进 stdout，tar 字节流就被警告文本污染了
+  return `docker save ${sh(safeRef(ref))}`
+}
+
+/** `docker load` 不带 -i 时默认从 stdin 读 tar，比 `-i -` 兼容性更好 */
+export function dockerImageLoadStreamCommand(): string {
+  return 'docker load'
+}
+
+/**
+ * 导出前的预估总字节数，只用来让进度条有分母。
+ * `docker image inspect` 给的是镜像层大小，tar 实际会略大；拿不到就返回 0，
+ * 界面按"未知总量"显示速度和已传字节，不阻塞传输本身。
+ */
+export async function dockerImageSize(exec: ExecFn, ref: string): Promise<number> {
+  try {
+    const { stdout, code } = await exec(
+      `docker image inspect -f '{{.Size}}' ${sh(safeRef(ref))} 2>/dev/null`
+    )
+    if (code !== 0) return 0
+    const n = Number(stdout.trim().split(/\s+/)[0])
+    return Number.isFinite(n) && n > 0 ? n : 0
+  } catch {
+    return 0
+  }
+}
+
 export async function dockerNetworks(exec: ExecFn): Promise<DockerNetwork[]> {
   const { stdout } = await exec(`export LC_ALL=C; docker network ls --format '{{json .}}' 2>&1`)
   return jsonLines<Record<string, string>>(stdout).map((row) => ({

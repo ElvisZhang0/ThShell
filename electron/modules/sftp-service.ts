@@ -300,7 +300,7 @@ export async function readRemoteTail(
 /** 上报节流间隔（毫秒）。10 次/秒肉眼已经连续，再密就是白烧 IPC。 */
 const PROGRESS_INTERVAL = 100
 
-interface ReporterInit {
+export interface ReporterInit {
   sessionId: string
   direction: 'upload' | 'download'
   filename: string
@@ -313,9 +313,14 @@ interface ReporterInit {
   total: number
   /** 目录传输时的文件总数 */
   fileCount?: number
+  /**
+   * 外部指定的传输 id。镜像导入/导出在 docker save/load 阶段就要往底部
+   * 挂一条进度，等真正开始 SFTP 时必须复用同一个 id，否则会出现两条。
+   */
+  transferId?: string
 }
 
-interface Reporter {
+export interface Reporter {
   /** 传输 id：界面的暂停/继续/取消都拿它当句柄，必须和任务注册表里的一致 */
   readonly id: string
   setTotal(total: number): void
@@ -341,11 +346,11 @@ interface Reporter {
  *      渲染进程只管显示，避免两边各算一套导致数字对不上。
  *   3. 收尾时把 transferred 对齐到 total，否则进度条永远停在 99%。
  */
-function createReporter(
+export function createReporter(
   init: ReporterInit,
   onProgress: (p: TransferProgress) => void
 ): Reporter {
-  const transferId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const transferId = init.transferId ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   const startedAt = Date.now()
 
   let total = init.total
@@ -475,7 +480,8 @@ export async function downloadRemote(
   remotePath: string,
   localPath: string,
   onProgress: (p: TransferProgress) => void,
-  sessionId: string
+  sessionId: string,
+  transferId?: string
 ): Promise<string> {
   fs.mkdirSync(path.dirname(localPath), { recursive: true })
   const filename = path.basename(remotePath)
@@ -490,7 +496,15 @@ export async function downloadRemote(
   }
 
   await runTask(
-    { sessionId, direction: 'download', filename, from: remotePath, to: localPath, total: size },
+    {
+      sessionId,
+      direction: 'download',
+      filename,
+      from: remotePath,
+      to: localPath,
+      total: size,
+      transferId
+    },
     onProgress,
     async ({ ctl, reporter }) => {
       let sent = 0
@@ -528,7 +542,8 @@ export async function uploadLocal(
   localPath: string,
   remotePath: string,
   onProgress: (p: TransferProgress) => void,
-  sessionId: string
+  sessionId: string,
+  transferId?: string
 ): Promise<string> {
   const filename = path.basename(localPath)
 
@@ -540,7 +555,15 @@ export async function uploadLocal(
   }
 
   await runTask(
-    { sessionId, direction: 'upload', filename, from: localPath, to: remotePath, total: size },
+    {
+      sessionId,
+      direction: 'upload',
+      filename,
+      from: localPath,
+      to: remotePath,
+      total: size,
+      transferId
+    },
     onProgress,
     async ({ ctl, reporter }) => {
       let sent = 0

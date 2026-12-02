@@ -11,16 +11,18 @@ import TransferDock from './components/TransferDock.vue'
 import ServerDialog from './components/ServerDialog.vue'
 import SettingsDialog from './components/SettingsDialog.vue'
 import AboutDialog from './components/AboutDialog.vue'
+import DonateDialog from './components/DonateDialog.vue'
 import HelpDialog from './components/HelpDialog.vue'
 import UpdateDialog from './components/UpdateDialog.vue'
 import { runCheck, updateState } from './utils/update-state'
-import { ElNotification } from 'element-plus'
+import { ElMessage, ElNotification } from 'element-plus'
 
 const store = useAppStore()
 const serverDialogVisible = ref(false)
 const editingServerId = ref<string | null>(null)
 const settingsVisible = ref(false)
 const aboutVisible = ref(false)
+const donateVisible = ref(false)
 const helpVisible = ref(false)
 const updateVisible = ref(false)
 
@@ -66,6 +68,7 @@ let offState: (() => void) | undefined
 let offProgress: (() => void) | undefined
 let offTransfer: (() => void) | undefined
 let offShellExit: (() => void) | undefined
+let offCopyRequest: (() => void) | undefined
 
 // 主题是全局的：改 settings.theme 后写到 <html data-theme>，
 // CSS 变量整体切换，终端那边另有 watch 同步 xterm 配色
@@ -118,6 +121,12 @@ onMounted(async () => {
   offTransfer = window.api.transfer.onChanged(() => void store.loadTransferLog())
   // 本地 shell 是被我们 spawn 出来的子进程，它自己退（敲 exit / 崩了）只有主进程知道
   offShellExit = window.api.shell.onExit((payload) => store.applyShellExit(payload))
+  // 右键菜单的「复制」：只有真点了菜单项主进程才发这个信号，渲染层拿选区写剪贴板
+  offCopyRequest = window.api.clipboard.onCopyRequest(() => {
+    const text = window.getSelection()?.toString() ?? ''
+    if (!text) return
+    void window.api.clipboard.write(text).then(() => ElMessage.success('复制成功'))
+  })
 
   // 启动后静默查一次更新：默认就走内置的 GitHub 源，不需要用户配任何东西。
   // **不弹窗** —— 有新版只在「关于」按钮上点个圆点，装不装、什么时候装由用户决定。
@@ -138,6 +147,7 @@ onUnmounted(() => {
   offProgress?.()
   offTransfer?.()
   offShellExit?.()
+  offCopyRequest?.()
   if (store.metricsTimer) clearInterval(store.metricsTimer)
 })
 </script>
@@ -151,6 +161,7 @@ onUnmounted(() => {
       @open-settings="openSettings"
       @toggle-sidebar="toggleSidebar"
       @open-about="aboutVisible = true"
+      @open-donate="donateVisible = true"
       @open-help="helpVisible = true"
       @open-update="updateVisible = true"
     />
@@ -191,6 +202,7 @@ onUnmounted(() => {
     <ServerDialog v-model="serverDialogVisible" :server-id="editingServerId" />
     <SettingsDialog v-model="settingsVisible" />
     <AboutDialog v-model="aboutVisible" />
+    <DonateDialog v-model="donateVisible" />
     <HelpDialog v-model="helpVisible" />
     <UpdateDialog v-model="updateVisible" />
   </div>

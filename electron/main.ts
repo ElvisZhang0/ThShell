@@ -35,6 +35,9 @@ import {
   dockerContainerDetail,
   dockerContainerLogs,
   dockerContainers,
+  dockerImageLoadStreamCommand,
+  dockerImageSaveStreamCommand,
+  dockerImageSize,
   dockerImages,
   dockerNetworks,
   dockerOverview,
@@ -44,9 +47,26 @@ import {
   dockerRemoveNetwork,
   dockerRemoveVolume,
   dockerLogsFollowCommand,
+  dockerLoginCommand,
+  dockerPushCommand,
+  dockerTagCommand,
   dockerVolumes,
-  probeDocker
+  probeDocker,
+  safeRegistryHost,
+  withRegistryHost
 } from './modules/docker'
+import { registryLogin, registryPush } from './modules/docker-registry'
+import {
+  applyRegistryConfig,
+  changeDataRoot,
+  migrateDataRootCommand,
+  readDaemonConfigCommand,
+  readRegistryConfig,
+  validateDataRoot,
+  validateInsecure,
+  validateMirror,
+  writeDaemonConfigCommand
+} from './modules/docker-config'
 import {
   checkRemoteWritable,
   downloadDirectory,
@@ -80,6 +100,7 @@ import {
   loadTransferLog,
   removeTransfer
 } from './modules/transfer-log'
+import { exportImageStream, importImageStream } from './modules/image-stream'
 import {
   isLocalWritable,
   listLocal,
@@ -98,6 +119,7 @@ import {
 import { DEFAULT_UPDATE_FEEDS } from './types'
 import type {
   AppInfo,
+  DockerDataRootRequest,
   FileEntry,
   MountRequest,
   NetConfigApply,
@@ -158,8 +180,12 @@ const localShell = new LocalShellManager(
   (payload) => safeSend('shell:exit', payload)
 )
 
+/** 原始 handler 登记表：冒烟里临时替换 IPC（如镜像导入导出）后靠它恢复 */
+const ipcHandlers = new Map<string, (...args: any[]) => any>()
+
 /** 统一把异常转成前端可直接展示的中文消息 */
 function register(channel: string, handler: (...args: any[]) => any): void {
+  ipcHandlers.set(channel, handler)
   ipcMain.handle(channel, async (_event, ...args) => {
     try {
       return await handler(...args)
@@ -200,11 +226,15 @@ function setupAppMenu(): void {
  * 返回 null 表示这个位置不该弹菜单（没选区、也不是输入框），
  * 界面上其它地方保持"右键没反应"的原样。
  */
-function contextMenuTemplate(params: {
-  selectionText?: string
-  isEditable?: boolean
-  editFlags?: { canPaste?: boolean; canCopy?: boolean; canCut?: boolean }
-}): MenuItemConstructorOptions[] | null {
+function contextMenuTemplate(
+  params: {
+    selectionText?: string
+    isEditable?: boolean
+    editFlags?: { canPaste?: boolean; canCopy?: boolean; canCut?: boolean }
+  },
+  /** 只读区点「复制」时回调；由调用方决定怎么把选区写进剪贴板并提示 */
+  onCopy?: () => void
+): MenuItemConstructorOptions[] | null {
   const sel = (params.selectionText || '').trim()
 
   if (params.isEditable) {
@@ -219,14 +249,13 @@ function contextMenuTemplate(params: {
 
   if (!sel) return null
 
-  // 选区信息放进标题：日志里拖了半天，能一眼确认到底选了多少、选对没
-  const lines = sel.split('\n').length
-  return [
-    {
-      label: lines > 1 ? `复制选中的 ${lines} 行` : `复制选中的 ${sel.length} 个字符`,
-      role: 'copy'
-    }
-  ]
+  /*
+   * 只读区只有一项「复制」。刻意不用 role:'copy'：
+   *   role 会绑上原生复制命令，Ctrl+A 之后右键一弹菜单，选区就被系统复制掉了，
+   *   用户还没点菜单项就看到「已复制」的提示。改成显式 click，只有真点了才复制。
+   * 具体写入走渲染层（能拿到完整选区），这里只发个信号。
+   */
+  return [{ label: '复制', click: () => onCopy?.() }]
 }
 
 function createWindow(): void {
@@ -273,7 +302,9 @@ function createWindow(): void {
    * 冒烟要核对"到底弹了什么"，所以留一个引用（也方便弹卡住时强行关掉）。
    */
   mainWindow.webContents.on('context-menu', (_event, params) => {
-    const template = contextMenuTemplate(params)
+    const template = contextMenuTemplate(params, () => {
+      mainWindow?.webContents.send('clipboard:copy-request')
+    })
     if (!template) return
     lastContextMenu = Menu.buildFromTemplate(template)
     lastContextMenu.popup({ window: mainWindow! })
@@ -884,6 +915,110 @@ function createWindow(): void {
           `[smoke] ${followCap.includes('--tail 5000') ? 'PASS' : 'FAIL'} tail 封顶 5000 ${followCap}`
         )
 
+        // 镜像导入导出：stdout/stdin 直连，不再落远程 /tmp；仍验镜像名注入防护
+        const saveCmd = dockerImageSaveStreamCommand('nginx:1.27')
+        const loadCmd = dockerImageLoadStreamCommand()
+        let badSave = ''
+        try {
+          badSave = dockerImageSaveStreamCommand('x; rm -rf /')
+        } catch {
+          badSave = 'REJECTED'
+        }
+        const saveStreamOk =
+          saveCmd.startsWith('docker save ') &&
+          saveCmd.includes("'nginx:1.27'") &&
+          !saveCmd.includes(' -o ') &&
+          !saveCmd.includes('2>&1')
+        console.log(`[smoke] ${saveStreamOk ? 'PASS' : 'FAIL'} 导出走 stdout 且不并 stderr ${saveCmd}`)
+        console.log(
+          `[smoke] ${loadCmd === 'docker load' ? 'PASS' : 'FAIL'} 导入从 stdin 读 ${loadCmd}`
+        )
+        console.log(
+          `[smoke] ${!saveCmd.includes('/tmp') && !loadCmd.includes('/tmp') ? 'PASS' : 'FAIL'} 不再使用远程临时文件`
+        )
+        console.log(
+          `[smoke] ${badSave === 'REJECTED' ? 'PASS' : 'FAIL'} 镜像名注入被拒绝 ${badSave}`
+        )
+
+        // 镜像仓库源：login 密码走 stdin（命令行里没有密码）、host 白名单、前缀拼接不重复
+        const loginCmd = dockerLoginCommand('harbor.example.com:5000', 'admin')
+        const tagCmd = dockerTagCommand('nginx:1.27', 'harbor.example.com:5000/team/app:v1')
+        const pushCmd = dockerPushCommand('harbor.example.com:5000/team/app:v1')
+        let badHost = ''
+        try {
+          badHost = safeRegistryHost('harbor.com; rm -rf /')
+        } catch {
+          badHost = 'REJECTED'
+        }
+        const joined = withRegistryHost('harbor.example.com:5000', 'team/app:v1')
+        const joinedTwice = withRegistryHost(
+          'harbor.example.com:5000',
+          'harbor.example.com:5000/team/app:v1'
+        )
+        console.log(
+          `[smoke] ${loginCmd.includes('--password-stdin') && loginCmd.includes("'admin'") && !loginCmd.includes('s3cr3t') ? 'PASS' : 'FAIL'} login 密码走 stdin 不进命令行 ${loginCmd}`
+        )
+        console.log(
+          `[smoke] ${tagCmd.startsWith('docker tag') && pushCmd.startsWith('docker push') ? 'PASS' : 'FAIL'} 仓库 tag/push 命令构造 ${tagCmd}`
+        )
+        console.log(
+          `[smoke] ${badHost === 'REJECTED' ? 'PASS' : 'FAIL'} 仓库地址注入被拒绝 ${badHost}`
+        )
+        console.log(
+          `[smoke] ${joined === 'harbor.example.com:5000/team/app:v1' && joinedTwice === joined ? 'PASS' : 'FAIL'} 仓库前缀拼接不重复 ${joined}`
+        )
+        console.log(
+          `[smoke] ${ipcHandlers.has('docker:registry-login') && ipcHandlers.has('docker:registry-push') ? 'PASS' : 'FAIL'} 仓库 IPC 已注册`
+        )
+
+        // daemon.json 仓库配置：地址校验 + 写回命令形态（不碰真机）
+        const mirrorOk = validateMirror('https://docker.1ms.run').ok
+        const mirrorBad =
+          validateMirror('docker.1ms.run').ok === false &&
+          validateMirror('https://x; rm -rf /').ok === false
+        const insecureOk = validateInsecure('172.30.10.211:5000').ok
+        const insecureBad =
+          validateInsecure('http://172.30.10.211:5000').ok === false &&
+          validateInsecure('172.30.10.211:5000/x').ok === false
+        const regWriteCmd = writeDaemonConfigCommand(
+          JSON.stringify({
+            'data-root': '/data/docker',
+            'registry-mirrors': ['https://docker.1ms.run'],
+            'insecure-registries': ['172.30.10.211:5000']
+          }),
+          'sudo -n '
+        )
+        console.log(
+          `[smoke] ${mirrorOk && mirrorBad && insecureOk && insecureBad ? 'PASS' : 'FAIL'} daemon 仓库地址校验 ${JSON.stringify({ mirrorOk, mirrorBad, insecureOk, insecureBad })}`
+        )
+        console.log(
+          `[smoke] ${regWriteCmd.includes('base64 -d') && regWriteCmd.includes("'/etc/docker/daemon.json'") ? 'PASS' : 'FAIL'} daemon 仓库配置写回走 base64`
+        )
+        console.log(
+          `[smoke] ${ipcHandlers.has('docker:registry-config-read') && ipcHandlers.has('docker:registry-config-apply') ? 'PASS' : 'FAIL'} daemon 仓库配置 IPC 已注册`
+        )
+
+        // data-root：路径白名单 + 命令形态（不碰真机，只验构造）
+        const rootOk = validateDataRoot('/data/docker').ok && validateDataRoot('/data').ok
+        const rootBad = [
+          validateDataRoot('relative/path').ok,
+          validateDataRoot('/data/$HOME').ok,
+          validateDataRoot('/data/../etc').ok,
+          validateDataRoot('/').ok
+        ].every((v) => !v)
+        const migCmd = migrateDataRootCommand('/var/lib/docker', '/data/docker', 'sudo -n ')
+        const cfgCmd = writeDaemonConfigCommand('{"data-root":"/data/docker"}', 'sudo -n ')
+        const readCfgCmd = readDaemonConfigCommand('sudo -n ')
+        console.log(
+          `[smoke] ${rootOk && rootBad ? 'PASS' : 'FAIL'} data-root 路径白名单 ${JSON.stringify({ rootOk, rootBad })}`
+        )
+        console.log(
+          `[smoke] ${migCmd.includes("cp -a '/var/lib/docker'/.") && migCmd.includes("mkdir -p '/data/docker'") ? 'PASS' : 'FAIL'} data-root 迁移命令 ${migCmd}`
+        )
+        console.log(
+          `[smoke] ${cfgCmd.includes('base64 -d') && cfgCmd.includes("'/etc/docker/daemon.json'") && readCfgCmd.includes('cat') ? 'PASS' : 'FAIL'} daemon.json 读写命令走 base64 ${cfgCmd.split('\n')[0]}`
+        )
+
         await wait(1500)
         await js(
           `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
@@ -1165,8 +1300,15 @@ function createWindow(): void {
         const tplSel = contextMenuTemplate({ selectionText: 'aaa\nbbb\nccc' })
         const tplBlank = contextMenuTemplate({ selectionText: '   ' })
         const tplInput = contextMenuTemplate({ isEditable: true, selectionText: '' })
+        let copyClicked = false
+        const tplWithCb = contextMenuTemplate({ selectionText: 'aaa\nbbb\nccc' }, () => {
+          copyClicked = true
+        })
+        // Electron 的 click 签名带三个参数，这里只关心回调有没有被触发；
+        // 用空参数调用即可（我们的回调不读参数）
+        ;(tplWithCb?.[0].click as unknown as (() => void) | undefined)?.()
         console.log(
-          `[smoke] ${tplSel?.length === 1 && tplSel[0].role === 'copy' && tplSel[0].label === '复制选中的 3 行' ? 'PASS' : 'FAIL'} 右键菜单：选区给复制项 ${JSON.stringify(tplSel?.map((i) => i.label))}`
+          `[smoke] ${tplSel?.length === 1 && !tplSel[0].role && tplSel[0].label === '复制' && copyClicked ? 'PASS' : 'FAIL'} 右键菜单：选区只给「复制」且需点才触发 ${JSON.stringify(tplSel?.map((i) => i.label))}`
         )
         console.log(
           `[smoke] ${tplBlank === null ? 'PASS' : 'FAIL'} 右键菜单：空白处不弹`
@@ -1188,7 +1330,10 @@ function createWindow(): void {
           lastContextMenu = Menu.buildFromTemplate(popTpl!)
           lastContextMenu.popup({ window: mainWindow! })
           await wait(250)
-          popOk = lastContextMenu.items.length === 1 && lastContextMenu.items[0].role === 'copy'
+          popOk =
+            lastContextMenu.items.length === 1 &&
+            !lastContextMenu.items[0].role &&
+            lastContextMenu.items[0].label === '复制'
           lastContextMenu.closePopup()
           await wait(200)
         } catch (err) {
@@ -1226,6 +1371,41 @@ function createWindow(): void {
         )
 
         await shot('thshell-docker-logs.png')
+
+        // 日志搜索：拿日志里真实存在的一段当关键字，确认命中高亮、计数和清空恢复
+        const searchTerm = await js(`(() => {
+          const input = document.querySelector('.log-search input')
+          if (!input) return 'no-input'
+          const body = document.querySelector('.log-body')?.textContent || ''
+          const line = body.split('\\n').find((l) => l.trim().length >= 12) || ''
+          const term = line.trim().slice(0, 10)
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(input, term)
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+          return term
+        })()`)
+        await wait(500)
+        const logSearch = (await js(`(() => ({
+          marks: document.querySelectorAll('.log-body .log-hit').length,
+          current: document.querySelectorAll('.log-body .log-hit.current').length,
+          count: (document.querySelector('.log-search .hit-count')?.textContent || '').trim(),
+          bodyLen: (document.querySelector('.log-body')?.textContent || '').length
+        }))()`)) as { marks: number; current: number; count: string; bodyLen: number }
+        console.log(
+          `[smoke] ${typeof searchTerm === 'string' && searchTerm.length > 0 && searchTerm !== 'no-input' && logSearch.marks > 0 && logSearch.current === 1 && /\d+\/\d+/.test(logSearch.count) && logSearch.bodyLen > 20 ? 'PASS' : 'FAIL'} 日志搜索命中高亮与计数 ${JSON.stringify({ term: searchTerm, ...logSearch })}`
+        )
+        await js(`(() => {
+          const input = document.querySelector('.log-search input')
+          if (!input) return
+          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+          setter.call(input, '')
+          input.dispatchEvent(new Event('input', { bubbles: true }))
+        })()`)
+        await wait(300)
+        const searchCleared = (await js(
+          `document.querySelectorAll('.log-body .log-hit').length === 0 && (document.querySelector('.log-body')?.textContent || '').length > 20`
+        )) as boolean
+        console.log(`[smoke] ${searchCleared ? 'PASS' : 'FAIL'} 清空搜索词后日志正文恢复`)
 
         // 静态模式：关掉实时 → 长连接立即退掉；点刷新走一次性快照，内容照样在
         await js(
@@ -1265,11 +1445,221 @@ function createWindow(): void {
         await wait(2200)
         const imgRows = (await js(`document.querySelectorAll('.dk .row').length`)) as number
         console.log(`[smoke] ${imgRows > 0 ? 'PASS' : 'FAIL'} 镜像行数=${imgRows}`)
+        // 导入在工具栏、导出在每一行；两个按钮都要真的渲染出来
+        const imgOps = (await js(`(() => ({
+          imp: !!document.querySelector('.image-import'),
+          exp: !!document.querySelector('.dk-body.images .row .op-export')
+        }))()`)) as { imp: boolean; exp: boolean }
+        console.log(`[smoke] ${imgOps.imp && imgOps.exp ? 'PASS' : 'FAIL'} 镜像导入/导出按钮 ${JSON.stringify(imgOps)}`)
+        const regUi = (await js(`(() => ({
+          noGear: !document.querySelector('.registry-manage'),
+          noPush: !document.querySelector('.dk-body.images .row .op-push')
+        }))()`)) as { noGear: boolean; noPush: boolean }
+        console.log(
+          `[smoke] ${regUi.noGear && regUi.noPush ? 'PASS' : 'FAIL'} 镜像标签无仓库齿轮/推送按钮 ${JSON.stringify(regUi)}`
+        )
+        const noInlineBar = (await js(
+          `!document.querySelector('.image-progress')`
+        )) as boolean
+        console.log(`[smoke] ${noInlineBar ? 'PASS' : 'FAIL'} 镜像标签无重复就地进度条`)
+        // 导出信息只走底部传输：注入一条 50% 的导出进度，确认底部摘要能显示镜像名和百分比
+        safeSend('sftp:progress', {
+          transferId: `smoke-img-${Date.now()}`,
+          sessionId: ssh.listSessions()[0] ?? '',
+          direction: 'download',
+          filename: '正在导出镜像 nginx:1.27…',
+          from: '/tmp/thshell-image-smoke.tar',
+          to: '/tmp/thshell-smoke.tar',
+          transferred: 512,
+          total: 1024,
+          speed: 12345,
+          elapsed: 1000,
+          done: false
+        })
+        await wait(400)
+        const dockSum = (await js(
+          `document.querySelector('.h-sum')?.textContent.trim() || ''`
+        )) as string
+        console.log(
+          `[smoke] ${dockSum.includes('正在导出镜像 nginx:1.27') && dockSum.includes('50%') ? 'PASS' : 'FAIL'} 镜像导出进度在底部传输显示 ${JSON.stringify(dockSum)}`
+        )
+
+        /**
+         * 两个镜像同时导出：打包阶段（SFTP 还没开始）也必须各自有一条进度。
+         * 以前打包阶段不发事件，小镜像传完才冒出一条，大镜像那条全程不可见。
+         * 这里注入两条不同 transferId 的"正在打包"进度，验证底部能同时挂两条。
+         */
+        const stageIds = [`smoke-stage-a-${Date.now()}`, `smoke-stage-b-${Date.now()}`]
+        for (const [i, id] of stageIds.entries()) {
+          safeSend('sftp:progress', {
+            transferId: id,
+            sessionId: ssh.listSessions()[0] ?? '',
+            direction: 'download',
+            filename: `正在导出镜像 stage-${i}…`,
+            from: `docker save stage-${i}`,
+            to: `/tmp/thshell-smoke-stage-${i}.tar`,
+            transferred: 0,
+            total: 0,
+            speed: 0,
+            elapsed: 0,
+            done: false
+          })
+        }
+        await wait(200)
+        // 面板默认收起，先点开头再数行；断言完恢复原状
+        const dockWasOpen = (await js(
+          `document.querySelector('.dock')?.classList.contains('open') || false`
+        )) as boolean
+        if (!dockWasOpen) await js(`document.querySelector('.dock .head')?.click()`)
+        await wait(200)
+        const stageRows = (await js(`(() => {
+          const rows = [...document.querySelectorAll('.dock .row.live')]
+          return rows.filter((r) => r.textContent.includes('正在导出镜像 stage-')).length
+        })()`)) as number
+        console.log(
+          `[smoke] ${stageRows === 2 ? 'PASS' : 'FAIL'} 两个镜像打包阶段各有一条进度 ${stageRows}`
+        )
+        if (!dockWasOpen) await js(`document.querySelector('.dock .head')?.click()`)
+        // 收掉这两条，别污染后面的并发断言
+        for (const id of stageIds) {
+          safeSend('sftp:progress', {
+            transferId: id,
+            sessionId: ssh.listSessions()[0] ?? '',
+            direction: 'download',
+            filename: '已导出镜像',
+            from: '',
+            to: '',
+            transferred: 0,
+            total: 0,
+            speed: 0,
+            elapsed: 0,
+            done: true,
+            canceled: true
+          })
+        }
+        await wait(1500)
         await shot('thshell-docker-images.png')
+
+        /**
+         * 并发门槛：以前一个 imageBusy 把导入/导出全锁死，同时只能跑一条。
+         * 真实 save/load 不能在冒烟里跑（会在生产机写临时文件），这里临时把
+         * 文件选择 + save/load 四个 IPC 换成受控假任务，真实点击两个导出按钮 +
+         * 一次多选导入（两个 tar），确认峰值并发 4、按钮不锁、角标和行内状态正确。
+         */
+        const savedIpc = {
+          pickSave: ipcHandlers.get('dialog:pickSave'),
+          pickFiles: ipcHandlers.get('dialog:pickFiles'),
+          exp: ipcHandlers.get('docker:image-export'),
+          imp: ipcHandlers.get('docker:image-import')
+        }
+        const canPatch = Object.values(savedIpc).every(Boolean)
+        const patchIpc = (channel: string, handler: (...args: any[]) => any) => {
+          // Electron 的 ipcMain.handle 不允许同 channel 注册第二次，先摘掉再挂
+          ipcMain.removeHandler(channel)
+          register(channel, handler)
+        }
+        let fakeRunning = 0
+        let fakePeak = 0
+        const fakeHold = () =>
+          new Promise<string>((resolve) => {
+            fakeRunning++
+            fakePeak = Math.max(fakePeak, fakeRunning)
+            setTimeout(() => {
+              fakeRunning--
+              resolve('ok')
+            }, 700)
+          })
+        if (canPatch) {
+          patchIpc('dialog:pickSave', async () => '/tmp/thshell-smoke-export.tar')
+          patchIpc('dialog:pickFiles', async () => [
+            '/tmp/thshell-smoke-a.tar',
+            '/tmp/thshell-smoke-b.tar'
+          ])
+          patchIpc('docker:image-export', async () => fakeHold())
+          patchIpc('docker:image-import', async () => fakeHold())
+        }
+        let concurrent: Record<string, unknown> = { skipped: !canPatch, reason: 'handler missing' }
+        if (canPatch) {
+          await js(
+            `(() => { const bs = [...document.querySelectorAll('.dk-body.images .row .op-export')];
+              bs[0]?.click(); bs[1]?.click(); document.querySelector('.image-import')?.click() })()`
+          )
+          await wait(180)
+          const during = (await js(`(() => ({
+            badge: document.querySelector('.image-import .task-count')?.textContent.trim() || '',
+            busy: document.querySelectorAll('.op-export.busy').length,
+            rowDisabled: [...document.querySelectorAll('.dk-body.images .row .op-export')].slice(0,2).some((b) => b.disabled),
+            impDisabled: !!document.querySelector('.image-import')?.disabled
+          }))()`)) as {
+            badge: string
+            busy: number
+            rowDisabled: boolean
+            impDisabled: boolean
+          }
+          await wait(800)
+          const after = (await js(`(() => ({
+            badge: document.querySelector('.image-import .task-count')?.textContent.trim() || '',
+            busy: document.querySelectorAll('.op-export.busy').length
+          }))()`)) as { badge: string; busy: number }
+          concurrent = { during, after, peak: fakePeak }
+          // 无论断言如何都要恢复，否则后续冒烟会拿到假的文件对话框
+          patchIpc('dialog:pickSave', savedIpc.pickSave!)
+          patchIpc('dialog:pickFiles', savedIpc.pickFiles!)
+          patchIpc('docker:image-export', savedIpc.exp!)
+          patchIpc('docker:image-import', savedIpc.imp!)
+        }
+        const cd = concurrent.during as
+          | { badge: string; busy: number; rowDisabled: boolean; impDisabled: boolean }
+          | undefined
+        console.log(
+          `[smoke] ${cd && cd.badge === '4' && cd.busy >= 1 && !cd.rowDisabled && !cd.impDisabled && concurrent.peak === 4 ? 'PASS' : 'FAIL'} 镜像导入导出并发（2 导出 + 2 导入） ${JSON.stringify(concurrent)}`
+        )
+        await wait(600)
 
         await clickSeg('概览')
         await wait(2200)
         await shot('thshell-docker-overview.png')
+
+        // data-root 入口：只验证弹窗能打开，绝不在冒烟里真改服务配置
+        const drOpened = await js(
+          `(() => { const b = [...document.querySelectorAll('.ov-grid .kv')].find((k) => k.textContent.includes('数据目录'))?.querySelector('.kv-act'); if (!b) return 'no-btn'; b.click(); return 'ok' })()`
+        )
+        await wait(500)
+        const drDialog = (await js(`(() => {
+          const d = document.querySelector('.dataroot-dialog')
+          if (!d) return null
+          return {
+            current: d.textContent.includes('当前数据目录'),
+            migrate: d.textContent.includes('迁移'),
+            ack: !!d.querySelector('.dr-footer .el-checkbox'),
+            submit: !!d.querySelector('.dr-footer .el-button--primary')
+          }
+        })()`)) as { current: boolean; migrate: boolean; ack: boolean; submit: boolean } | null
+        console.log(
+          `[smoke] ${drOpened === 'ok' && !!drDialog?.current && drDialog.migrate && drDialog.ack && drDialog.submit ? 'PASS' : 'FAIL'} data-root 修改入口与确认弹窗 ${JSON.stringify(drDialog)}`
+        )
+        await js(`document.querySelector('.dataroot-dialog .el-dialog__headerbtn')?.click()`)
+        await wait(400)
+
+        // 仓库配置入口挪到概览「数据目录」下一行：验证按钮能打开 daemon.json 配置弹窗
+        const regOpened = await js(
+          `(() => { const row = document.querySelector('.ov-grid .kv.registry-config'); if (!row || !row.textContent.includes('仓库配置')) return 'no-row'; const b = row.querySelector('.kv-act'); if (!b) return 'no-btn'; b.click(); return 'ok' })()`
+        )
+        await wait(700)
+        const regDialog = (await js(`(() => {
+          const d = document.querySelector('.registry-dialog')
+          if (!d) return null
+          return {
+            title: d.textContent.includes('配置 Docker 仓库地址'),
+            mirror: d.textContent.includes('镜像加速器'),
+            insecure: d.textContent.includes('不安全仓库')
+          }
+        })()`)) as { title: boolean; mirror: boolean; insecure: boolean } | null
+        console.log(
+          `[smoke] ${regOpened === 'ok' && !!regDialog?.title && regDialog.mirror && regDialog.insecure ? 'PASS' : 'FAIL'} 概览仓库配置入口（数据目录下一行） ${JSON.stringify(regDialog)}`
+        )
+        await js(`document.querySelector('.registry-dialog .el-dialog__headerbtn')?.click()`)
+        await wait(400)
 
         /**
          * 清理按钮行：点「一键清理」时按钮里会多出一个 loading 转圈图标。
@@ -8336,35 +8726,35 @@ function createWindow(): void {
         const checks: [string, boolean, string][] = []
         const push = (name: string, ok: boolean, detail = '') => checks.push([name, ok, detail])
 
-        // 收起按钮搬进侧边栏之后，标题栏只剩"救回来"的那一颗，所以要按状态分别验
+        // 打赏紧跟在关于后面，所以操作区最后一颗是打赏、倒数第二是「关于」下拉
         const actionsTail = (await js(`(() => {
           const box = document.querySelector('.actions')
           if (!box) return null
           const kids = [...box.children]
           return {
-            last: kids[kids.length - 1]?.className || '',
-            prevIcon: (kids[kids.length - 2]?.getAttribute('title') || '')
+            last: kids[kids.length - 1]?.getAttribute('title') || '',
+            prev: (kids[kids.length - 2]?.className || '')
           }
-        })()`)) as { last: string; prevIcon: string } | null
+        })()`)) as { last: string; prev: string } | null
         push(
-          '「关于」是操作区最后一个按钮',
-          !!actionsTail && actionsTail.last.includes('about-wrap'),
+          '「打赏」是操作区最后一个按钮',
+          !!actionsTail && actionsTail.last.includes('打赏'),
           actionsTail ? actionsTail.last : '没有 .actions'
         )
         push(
-          '它前面紧挨着「设置」',
-          !!actionsTail && actionsTail.prevIcon.includes('设置'),
-          actionsTail ? actionsTail.prevIcon : ''
+          '它前面紧挨着「关于」',
+          !!actionsTail && actionsTail.prev.includes('about-wrap'),
+          actionsTail ? actionsTail.prev : ''
         )
 
-        // 设置 / 关于这两个是纯图标按钮：描边必须是透明的，否则像两枚浮在标题栏上的圆片
+        // 设置 / 关于 / 打赏这三个是纯图标按钮：描边必须是透明的，否则像浮在标题栏上的圆片
         const circleBorder = (await js(`(() => {
           const bs = [...document.querySelectorAll('.actions .el-button.is-circle')]
           return bs.length ? bs.map((b) => getComputedStyle(b).borderTopColor) : null
         })()`)) as string[] | null
         push(
-          '设置 / 关于 两个圆按钮没有描边',
-          !!circleBorder && circleBorder.length === 2 && circleBorder.every((c) => c === 'rgba(0, 0, 0, 0)'),
+          '设置 / 关于 / 打赏 三个圆按钮没有描边',
+          !!circleBorder && circleBorder.length === 3 && circleBorder.every((c) => c === 'rgba(0, 0, 0, 0)'),
           circleBorder ? circleBorder.join(' / ') : '没找到圆按钮'
         )
 
@@ -8516,9 +8906,11 @@ function createWindow(): void {
         await shot('thshell-bar-dropdown-tint.png')
 
         // 「配置」已经从下拉里拿掉了 —— 齿轮就贴在旁边，重复一项只会让人多想一秒
+        // 按 title 精确定位：打赏按钮加进来后，操作区最后一颗不再是齿轮
         await js(`(() => {
-          const bs = [...document.querySelectorAll('.actions > button.el-button')]
-          bs[bs.length - 1]?.click()
+          const b = [...document.querySelectorAll('.actions > button.el-button')]
+            .find((x) => (x.getAttribute('title') || '').includes('设置'))
+          b?.click()
         })()`)
         await wait(700)
         push('齿轮按钮打开设置弹窗', await dialogOpen('设置'))
@@ -8558,6 +8950,27 @@ function createWindow(): void {
         // Electron / Chromium / Node 三个版本号必须真的取到，不能是占位的「—」
         push('版本档案取到了（不是占位符）', /\d+\.\d+\.\d+/.test(verText) && !verText.includes('—'), verText)
         await shot('thshell-bar-about-dialog.png')
+        await closeDialog()
+        await wait(400)
+
+        // 打赏：标题栏最后一个圆按钮点了要弹收款码，图片必须真的加载出来（不是碎图）
+        await js(`(() => {
+          const b = [...document.querySelectorAll('.actions > button.el-button')]
+            .find((x) => (x.getAttribute('title') || '').includes('打赏'))
+          b?.click()
+        })()`)
+        await wait(700)
+        push('打赏按钮打开打赏弹窗', await dialogOpen('打赏'))
+        const qr = (await js(`(() => {
+          const d = [...document.querySelectorAll('.el-dialog')]
+            .filter((el) => el.getBoundingClientRect().width > 0)
+            .find((el) => (el.querySelector('.el-dialog__title')?.textContent || '').includes('打赏'))
+          const img = d?.querySelector('.donate-dialog .qr, .qr')
+          if (!img) return null
+          return { loaded: img.complete && img.naturalWidth > 0, w: img.naturalWidth, src: img.getAttribute('src')?.slice(0, 40) }
+        })()`)) as { loaded: boolean; w: number; src: string } | null
+        push('收款二维码图片已加载', !!qr?.loaded, qr ? `naturalWidth=${qr.w} src=${qr.src}` : '没有图片')
+        await shot('thshell-bar-donate.png')
         await closeDialog()
         await wait(400)
 
@@ -8837,6 +9250,11 @@ function createWindow(): void {
           `getComputedStyle(document.querySelector('.dock .head')).cursor`
         )) as string
         push('展开时标题栏是上下拖拽的手柄', headCursor === 'ns-resize', headCursor)
+        // 右侧箭头是点击收起的按钮，不能跟着标题栏变成 ns-resize
+        const chevCursor = (await js(
+          `getComputedStyle(document.querySelector('.dock .h-chev')).cursor`
+        )) as string
+        push('展开时收起箭头是指针光标', chevCursor === 'pointer', chevCursor)
 
         // 往下狠拖：变矮，而且要真的落在列表的渲染高度上
         await dragHead(600)
@@ -8965,6 +9383,18 @@ function createWindow(): void {
             at: now - 7_200_000,
             ms: 8_400,
             canceled: true
+          },
+          /** 专门给右键菜单用：验完就删掉，不留给用户 */
+          {
+            id: 'smoke-rec-delete',
+            direction: 'download' as const,
+            filename: 'delete-me.tar.gz',
+            from: '/tmp/delete-me.tar.gz',
+            to: 'C:\\Users\\admin\\Downloads\\delete-me.tar.gz',
+            name: 'delete-me.tar.gz',
+            size: 12 * MB,
+            at: now - 30_000,
+            ms: 3_000
           }
         ]
         for (const rec of fake) appendTransfer(rec)
@@ -9018,7 +9448,65 @@ function createWindow(): void {
 
         // 记在文件里（重启还在），不是只活在内存
         const persisted = loadTransferLog().filter((r) => r.id.startsWith('smoke-rec-'))
-        push('记录落盘且带双端路径', persisted.length === 3 && !!persisted[0].from && !!persisted[0].to, `${persisted.length} 条`)
+        push('记录落盘且带双端路径', persisted.length === 4 && !!persisted[0].from && !!persisted[0].to, `${persisted.length} 条`)
+
+        /** 右键菜单：下载记录能定位本地产物、也能删记录；上传记录只给删记录 */
+        const menuFor = async (needle: string) => {
+          const opened = (await js(`(() => {
+            const row = [...document.querySelectorAll('.dock .row.done')]
+              .find((r) => r.textContent.includes('${needle}'))
+            if (!row) return false
+            row.dispatchEvent(new MouseEvent('contextmenu', {
+              bubbles: true, cancelable: true, clientX: 300, clientY: 400
+            }))
+            return true
+          })()`)) as boolean
+          await wait(200)
+          const items = (await js(`[...document.querySelectorAll('body > .ctx-menu .ctx-item')]
+            .map((e) => e.textContent.trim())`)) as string[]
+          return { opened, items }
+        }
+
+        const dlMenu = await menuFor('delete-me.tar.gz')
+        push(
+          '下载记录右键有「在资源管理器中打开」',
+          dlMenu.opened && dlMenu.items.some((t) => t.includes('在资源管理器中打开')),
+          dlMenu.items.join(' | ')
+        )
+        push(
+          '历史记录右键有「删除这条记录」',
+          dlMenu.items.some((t) => t.includes('删除记录')),
+          dlMenu.items.join(' | ')
+        )
+        const upMenu = await menuFor('qc_data.csv')
+        push(
+          '上传记录不显示「在资源管理器中打开」',
+          upMenu.opened && !upMenu.items.some((t) => t.includes('在资源管理器中打开')),
+          upMenu.items.join(' | ')
+        )
+
+        // 菜单跟着最近一次右键的行走，删之前要重新右键目标行
+        await menuFor('delete-me.tar.gz')
+
+        // 真点一次删除：UI 和落盘都要少一条，但绝不碰本地文件（这里只删历史）
+        await js(`(() => {
+          const item = [...document.querySelectorAll('body > .ctx-menu .ctx-item')]
+            .find((e) => e.textContent.includes('删除记录'))
+          item?.click()
+          return !!item
+        })()`)
+        await wait(450)
+        const afterDelete = (await js(`(() => ({
+          ui: [...document.querySelectorAll('.dock .row.done')]
+            .some((r) => r.textContent.includes('delete-me.tar.gz')),
+          menu: !!document.querySelector('body > .ctx-menu')
+        }))()`)) as { ui: boolean; menu: boolean }
+        push('点「删除这条记录」后该行消失、菜单收起', !afterDelete.ui && !afterDelete.menu, '')
+        push(
+          '删除只落盘到记录文件',
+          !loadTransferLog().some((r) => r.id === 'smoke-rec-delete'),
+          ''
+        )
 
         /**
          * 拖高的效果得拿"记录比默认高度还多"的画面才看得出来：
@@ -9342,6 +9830,19 @@ function registerIpc(): void {
   const dock = (sessionId: string) => (command: string) => ssh.exec(sessionId, command)
   register('docker:probe', (sessionId: string) => probeDocker(dock(sessionId)))
   register('docker:overview', (sessionId: string) => dockerOverview(dock(sessionId)))
+  register('docker:dataroot', (sessionId: string, req: DockerDataRootRequest) =>
+    changeDataRoot(dock(sessionId), req, (step, message) =>
+      safeSend('docker:dataroot-step', { sessionId, step, message })
+    )
+  )
+  register('docker:registry-config-read', (sessionId: string) =>
+    readRegistryConfig(dock(sessionId))
+  )
+  register('docker:registry-config-apply', (sessionId: string, req: any) =>
+    applyRegistryConfig(dock(sessionId), req, (step, message) =>
+      safeSend('docker:registry-config-step', { sessionId, step, message })
+    )
+  )
   register('docker:containers', (sessionId: string) => dockerContainers(dock(sessionId)))
   register('docker:container-action', (sessionId: string, id: string, action: any, force?: boolean) =>
     dockerContainerAction(dock(sessionId), id, action, force)
@@ -9386,6 +9887,136 @@ function registerIpc(): void {
   register('docker:remove-image', (sessionId: string, ref: string, force?: boolean) =>
     dockerRemoveImage(dock(sessionId), ref, force)
   )
+
+  // ---------- 镜像仓库源 ----------
+  // 按 id 从配置里取（密码已在 ConfigStore.load 里解密）；找不到就明确报错，
+  // 不把 undefined 传下去变成难懂的 "Cannot read property host"。
+  const findRegistry = (id: string) => {
+    const reg = store.load().registries?.find((r) => r.id === id)
+    if (!reg) throw new Error('仓库源不存在，请先在「仓库」里保存')
+    return reg
+  }
+  const openExecFor = (sessionId: string, command: string) => ssh.openExec(sessionId, command)
+  register('docker:registry-login', async (sessionId: string, registryId: string) =>
+    registryLogin(openExecFor, sessionId, findRegistry(registryId))
+  )
+  register(
+    'docker:registry-push',
+    async (sessionId: string, ref: string, registryId: string, targetName: string) =>
+      registryPush(
+        openExecFor,
+        dock(sessionId),
+        sessionId,
+        ref,
+        findRegistry(registryId),
+        targetName
+      )
+  )
+
+  /**
+   * 镜像导入/导出只在底部「传输」里显示一条进度。
+   *
+   * 远程不再落 /tmp：导出 = docker save 的 stdout 直接写本地 .part，
+   * 导入 = 本地 tar 直接喂给 docker load 的 stdin。进度、暂停/继续/取消、
+   * 落盘记录全部复用 SFTP 那套 reporter + TransferControl，只是数据通道换了。
+   *
+   * 点击先发一帧占位进度：大镜像 save 的头几秒还没有字节流动，
+   * 不发这帧底部会像没反应，同时导两个也只看得见先出字节的那个。
+   * 流真正起来后 reporter 复用同一个 transferId，不会出现两条记录。
+   */
+  const imageStageProgress = (
+    transferId: string,
+    sessionId: string,
+    filename: string,
+    from: string,
+    to: string,
+    direction: TransferProgress['direction'] = 'download'
+  ): TransferProgress => ({
+    transferId,
+    sessionId,
+    direction,
+    filename,
+    from,
+    to,
+    transferred: 0,
+    total: 0,
+    speed: 0,
+    elapsed: 0,
+    done: false
+  })
+
+  register('docker:image-export', async (sessionId: string, ref: string, localPath: string) => {
+    const transferId = `img-${randomUUID().replace(/-/g, '')}`
+    const label = `正在导出镜像 ${ref}…`
+    const doneLabel = `已导出镜像 ${ref}`
+    const stage = imageStageProgress(transferId, sessionId, label, `docker save ${ref}`, localPath)
+    emitProgress(stage)
+    let streamStarted = false
+    try {
+      const command = dockerImageSaveStreamCommand(ref)
+      // inspect 只为进度条拿个分母；拿不到按"未知总量"传，不挡住导出
+      const total = await dockerImageSize(dock(sessionId), ref)
+      streamStarted = true
+      await exportImageStream({
+        sessionId,
+        transferId,
+        filename: label,
+        doneLabel,
+        from: `docker save ${ref}`,
+        to: localPath,
+        direction: 'download',
+        total,
+        localPath,
+        command,
+        openExec: (sid, cmd) => ssh.openExec(sid, cmd),
+        onProgress: emitProgress
+      })
+      return localPath
+    } catch (err) {
+      // 流还没建起来时（非法镜像名 / 会话断开）没人收口，补一帧失败
+      if (!streamStarted) {
+        emitProgress({ ...stage, done: true, error: err instanceof Error ? err.message : String(err) })
+      }
+      if (err instanceof TransferCanceled) return ''
+      throw err
+    }
+  })
+
+  register('docker:image-import', async (sessionId: string, localPath: string) => {
+    const name = path.basename(localPath)
+    const transferId = `img-${randomUUID().replace(/-/g, '')}`
+    const label = `正在导入镜像 ${name}…`
+    const doneLabel = `已导入镜像 ${name}`
+    const stage = imageStageProgress(transferId, sessionId, label, localPath, 'docker load', 'upload')
+    emitProgress(stage)
+    let total = 0
+    try {
+      total = fs.statSync(localPath).size
+    } catch {
+      /* 文件在选完之后被删了，交给下面的 openExec / createReadStream 报错 */
+    }
+    try {
+      const out = await importImageStream({
+        sessionId,
+        transferId,
+        filename: label,
+        doneLabel,
+        from: localPath,
+        to: 'docker load',
+        direction: 'upload',
+        total,
+        localPath,
+        command: dockerImageLoadStreamCommand(),
+        openExec: (sid, cmd) => ssh.openExec(sid, cmd),
+        onProgress: emitProgress
+      })
+      return out || '镜像已导入'
+    } catch (err) {
+      if (err instanceof TransferCanceled) return ''
+      throw err
+    }
+  })
+
   register('docker:networks', (sessionId: string) => dockerNetworks(dock(sessionId)))
   register('docker:volumes', (sessionId: string) => dockerVolumes(dock(sessionId)))
   register('docker:remove-network', (sessionId: string, id: string) =>
@@ -9430,6 +10061,40 @@ function registerIpc(): void {
 
   register('transfer:list', () => loadTransferLog())
   register('transfer:clear', () => clearTransferLog())
+
+  /**
+   * 右键菜单只删"记录"，不碰本地文件。
+   * 删完广播一次：别的地方如果也开着传输列表，能同步少一行。
+   */
+  register('transfer:remove', (id: string) => {
+    const list = removeTransfer([id])
+    safeSend('transfer:changed', null)
+    return list
+  })
+
+  /**
+   * 从下载记录定位到本地产物。
+   *
+   * 目录用 openPath 直接展开，文件用 showItemInFolder 在资源管理器里选中 ——
+   * 目录走 showItemInFolder 只会选中父窗口里的文件夹，还得再双击一次。
+   * 目标不存在要报错：Electron 的 showItemInFolder 对不存在的路径是静默 no-op，
+   * 用户点了菜单却什么都没发生，只会以为功能坏了。
+   */
+  register('transfer:reveal', async (id: string) => {
+    const rec = loadTransferLog().find((r) => r.id === id)
+    if (!rec) throw new Error('这条传输记录已经不存在了')
+    if (rec.direction !== 'download') throw new Error('上传记录没有本地目标可以打开')
+    const target = rec.to
+    if (!target || !fs.existsSync(target)) {
+      throw new Error(`本地目标已不存在：${target || '（空路径）'}`)
+    }
+    if (rec.dir) {
+      const err = await shell.openPath(target)
+      if (err) throw new Error(err)
+    } else {
+      shell.showItemInFolder(target)
+    }
+  })
 
   /**
    * 传输的三个控制动作。
@@ -9560,8 +10225,12 @@ function registerIpc(): void {
   )
 
   // ---------- 系统对话框 ----------
-  register('dialog:pickFiles', async () => {
-    const result = await dialog.showOpenDialog({ properties: ['openFile', 'multiSelections'] })
+  register('dialog:pickFiles', async (filters?: { name: string; extensions: string[] }[]) => {
+    const result = await dialog.showOpenDialog({
+      properties: ['openFile', 'multiSelections'],
+      // 导入镜像只想看到 tar；不传 filters 的其它调用方行为不变
+      filters: filters?.length ? filters : undefined
+    })
     return result.canceled ? [] : result.filePaths
   })
   register('dialog:pickDir', async (defaultPath?: string) => {

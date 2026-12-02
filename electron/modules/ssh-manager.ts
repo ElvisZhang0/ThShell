@@ -298,6 +298,25 @@ export class SshManager {
   }
 
   /**
+   * 原始 exec 通道：给镜像导入/导出这类**二进制流**用。
+   *
+   * exec() 会把 stdout 按 UTF-8 解成字符串，tar 包里的任意字节经过那层解码
+   * 就废了；execFollow() 又只推字符串、没有 stdin。这里直接把 ssh2 的
+   * ClientChannel 交出去：调用方自己 `src.pipe(channel)` 或 `channel.pipe(sink)`，
+   * stderr 仍是独立的 Readable，不会混进 tar 数据里。
+   */
+  openExec(sessionId: string, command: string): Promise<ClientChannel> {
+    const session = this.sessions.get(sessionId)
+    if (!session) return Promise.reject(new Error('会话已断开'))
+    return new Promise<ClientChannel>((resolve, reject) => {
+      session.client.exec(command, (err, stream) => {
+        if (err) reject(err)
+        else resolve(stream)
+      })
+    })
+  }
+
+  /**
    * 长连接 exec：跑一条不会自己退出的命令（docker logs -f / tail -f），持续把输出推给调用方。
    *
    * 与 exec() 的一次性聚合不同 —— 那种要等命令退出才 resolve，对 `-f` 这类常驻命令等于死等。

@@ -135,7 +135,7 @@ async function copyText(text: string, tip: string) {
 }
 
 function copyAll() {
-  void copyText(lines.value.join('\n'), `已复制 ${lines.value.length} 行日志`)
+  void copyText(lines.value.join('\n'), '复制成功')
 }
 
 /**
@@ -175,7 +175,7 @@ function onKeydown(event: KeyboardEvent) {
   const text = sel.toString()
   if (!text) return
   event.preventDefault()
-  void copyText(text, `已复制 ${text.split('\n').length} 行日志`)
+  void copyText(text, '复制成功')
 }
 
 /** 切回前台补一轮：后台期间一直在排 timer，但没真的发请求 */

@@ -2,6 +2,9 @@ import { clipboard, contextBridge, ipcRenderer, type IpcRendererEvent } from 'el
 import type {
   AppConfig,
   ConfigResult,
+  DockerDataRootRequest,
+  DockerDataRootStep,
+  DockerRegistryConfigStep,
   DockerLogEvent,
   DockerLogState,
   ExecResult,
@@ -122,6 +125,8 @@ const api: ThShellApi = {
     /** 已结束的传输记录（新的在前），重启后还在 */
     list: (): Promise<TransferRecord[]> => ipcRenderer.invoke('transfer:list'),
     clear: (): Promise<TransferRecord[]> => ipcRenderer.invoke('transfer:clear'),
+    remove: (id: string): Promise<TransferRecord[]> => ipcRenderer.invoke('transfer:remove', id),
+    reveal: (id: string): Promise<void> => ipcRenderer.invoke('transfer:reveal', id),
     /** 主进程写完一条记录就通知一次，界面重新拉列表 */
     onChanged: (cb: () => void): (() => void) => {
       const handler = () => cb()
@@ -155,7 +160,8 @@ const api: ThShellApi = {
     paste: (srcPaths, destDir, mode) => ipcRenderer.invoke('local:paste', srcPaths, destDir, mode)
   },
   dialog: {
-    pickFiles: () => ipcRenderer.invoke('dialog:pickFiles'),
+    pickFiles: (filters?: { name: string; extensions: string[] }[]) =>
+      ipcRenderer.invoke('dialog:pickFiles', filters),
     pickDir: (defaultPath?: string) => ipcRenderer.invoke('dialog:pickDir', defaultPath),
     pickSave: (defaultName: string) => ipcRenderer.invoke('dialog:pickSave', defaultName)
   },
@@ -165,7 +171,8 @@ const api: ThShellApi = {
     write: (text: string) => {
       clipboard.writeText(text)
       return Promise.resolve()
-    }
+    },
+    onCopyRequest: (cb) => subscribe<void>('clipboard:copy-request', cb)
   },
   app: {
     version: () => ipcRenderer.invoke('app:version'),
@@ -185,6 +192,15 @@ const api: ThShellApi = {
   docker: {
     probe: (sessionId: string) => ipcRenderer.invoke('docker:probe', sessionId),
     overview: (sessionId: string) => ipcRenderer.invoke('docker:overview', sessionId),
+    dataRoot: (sessionId: string, req: DockerDataRootRequest) =>
+      ipcRenderer.invoke('docker:dataroot', sessionId, req),
+    onDataRootStep: (cb) => subscribe<DockerDataRootStep>('docker:dataroot-step', cb),
+    registryConfigRead: (sessionId: string) =>
+      ipcRenderer.invoke('docker:registry-config-read', sessionId),
+    registryConfigApply: (sessionId: string, req: any) =>
+      ipcRenderer.invoke('docker:registry-config-apply', sessionId, req),
+    onRegistryConfigStep: (cb) =>
+      subscribe<DockerRegistryConfigStep>('docker:registry-config-step', cb),
     containers: (sessionId: string) => ipcRenderer.invoke('docker:containers', sessionId),
     containerAction: (
       sessionId: string,
@@ -206,6 +222,14 @@ const api: ThShellApi = {
       ipcRenderer.invoke('docker:pull-image', sessionId, ref),
     removeImage: (sessionId: string, ref: string, force?: boolean) =>
       ipcRenderer.invoke('docker:remove-image', sessionId, ref, force),
+    registryLogin: (sessionId: string, registryId: string) =>
+      ipcRenderer.invoke('docker:registry-login', sessionId, registryId),
+    registryPush: (sessionId: string, ref: string, registryId: string, targetName: string) =>
+      ipcRenderer.invoke('docker:registry-push', sessionId, ref, registryId, targetName),
+    imageExport: (sessionId: string, ref: string, localPath: string) =>
+      ipcRenderer.invoke('docker:image-export', sessionId, ref, localPath),
+    imageImport: (sessionId: string, localPath: string) =>
+      ipcRenderer.invoke('docker:image-import', sessionId, localPath),
     networks: (sessionId: string) => ipcRenderer.invoke('docker:networks', sessionId),
     volumes: (sessionId: string) => ipcRenderer.invoke('docker:volumes', sessionId),
     removeNetwork: (sessionId: string, id: string) =>

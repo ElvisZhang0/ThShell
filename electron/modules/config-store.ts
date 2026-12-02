@@ -1,7 +1,7 @@
 import { app, safeStorage } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
-import type { AppConfig, ServerConfig } from '../types'
+import type { AppConfig, DockerRegistry, ServerConfig } from '../types'
 
 const DEFAULT_CONFIG: AppConfig = {
   groups: [{ id: 'default', name: '默认分组' }],
@@ -14,7 +14,8 @@ const DEFAULT_CONFIG: AppConfig = {
     // 更新源留空 = 用内置的 GitHub Releases；填了就用填的
     updateFeed: '',
     updateAutoCheck: true
-  }
+  },
+  registries: []
 }
 
 /**
@@ -77,7 +78,9 @@ export class ConfigStore {
         config = {
           groups: raw.groups?.length ? raw.groups : DEFAULT_CONFIG.groups,
           servers: Array.isArray(raw.servers) ? raw.servers : [],
-          settings
+          settings,
+          // 老配置没有 registries，补空数组，界面不必判空
+          registries: Array.isArray(raw.registries) ? raw.registries : []
         }
       }
     } catch (err) {
@@ -95,6 +98,10 @@ export class ConfigStore {
       password: this.decrypt(s.password),
       privateKey: this.decrypt(s.privateKey),
       passphrase: this.decrypt(s.passphrase)
+    }))
+    config.registries = (config.registries ?? []).map((r) => ({
+      ...r,
+      password: this.decrypt(r.password)
     }))
     this.cache = config
     return config
@@ -114,7 +121,11 @@ export class ConfigStore {
         privateKey: this.encrypt(s.privateKey),
         passphrase: this.encrypt(s.passphrase)
       })),
-      settings: config.settings
+      settings: config.settings,
+      registries: (config.registries ?? []).map((r: DockerRegistry) => ({
+        ...r,
+        password: this.encrypt(r.password)
+      }))
     }
     // 先写临时文件再 rename，避免写一半断电导致配置损坏
     const tmp = this.filePath + '.tmp'
@@ -136,7 +147,9 @@ export class ConfigStore {
         passphrase: undefined,
         // 代理密码同样属于凭据：导出的共享 JSON 里不能带，否则团队分享配置等于泄露
         proxy: s.proxy ? { ...s.proxy, password: undefined } : undefined
-      }))
+      })),
+      // 仓库密码同样是凭据：共享出去的配置里不能带
+      registries: (config.registries ?? []).map((r) => ({ ...r, password: undefined }))
     }
   }
 }

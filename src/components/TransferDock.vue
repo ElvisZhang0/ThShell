@@ -12,9 +12,11 @@
  * 终端/文件列表的高度。收起时也不浪费：这一行本身就显示当前传输的百分比。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useAppStore } from '../stores/app'
+import { useAppStore, cleanError } from '../stores/app'
 import type { TransferRecord } from '../../electron/types'
 import { ArrowDown, Close, Download, Sort, Upload, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus'
+import FileContextMenu, { type MenuItem } from './FileContextMenu.vue'
 import {
   formatDuration,
   formatEta,
@@ -76,7 +78,54 @@ function recordState(rec: TransferRecord): '失败' | '已取消' | '已完成' 
 function recordTitle(rec: TransferRecord): string {
   if (rec.error) return rec.error
   const base = `${rec.from} → ${rec.to}\n耗时 ${formatDuration(rec.ms)}`
-  return rec.canceled ? `已取消（未传完）\n${base}` : base
+  const hint = rec.direction === 'download' ? '\n右键：打开本地文件 / 删除记录' : '\n右键：删除记录'
+  return `${rec.canceled ? `已取消（未传完）\n${base}` : base}${hint}`
+}
+
+/* ------------------------------------------------------------ 右键菜单 */
+
+const ctxVisible = ref(false)
+const ctxX = ref(0)
+const ctxY = ref(0)
+const ctxItems = ref<MenuItem[]>([])
+const ctxRec = ref<TransferRecord | null>(null)
+
+/**
+ * 只在"已结束"的记录上给菜单：进行中的任务已经有暂停/取消按钮，
+ * 这时候再让"删除记录"混进来，点了只会删掉历史里那一行、进度还在跑，很怪。
+ *
+ * 上传记录没有本地产物，不给"在资源管理器中打开"；
+ * 下载（含目录下载、镜像导出）的 `to` 就是本地路径，直接拿它定位。
+ */
+function openRowMenu(event: MouseEvent, rec: TransferRecord): void {
+  ctxRec.value = rec
+  ctxX.value = event.clientX
+  ctxY.value = event.clientY
+  ctxItems.value = [
+    ...(rec.direction === 'download'
+      ? [{ key: 'reveal', label: '在资源管理器中打开', icon: 'reveal' }]
+      : []),
+    { key: 'sep' },
+    { key: 'delete', label: '删除记录', icon: 'delete', danger: true }
+  ]
+  ctxVisible.value = true
+}
+
+async function onCtxPick(key: string): Promise<void> {
+  const rec = ctxRec.value
+  ctxVisible.value = false
+  if (!rec) return
+  if (key === 'delete') {
+    await store.removeTransferLog(rec.id)
+    return
+  }
+  if (key === 'reveal') {
+    try {
+      await window.api.transfer.reveal(rec.id)
+    } catch (err) {
+      ElMessage.error(cleanError(err))
+    }
+  }
 }
 
 /* ------------------------------------------------------------ 拖拽调高度 */
@@ -125,8 +174,8 @@ function maxHeight(): number {
 
 function onHeadDown(e: PointerEvent): void {
   if (!open.value) return
-  // 「清空」按钮上按下鼠标是点按钮，不是拖面板
-  if ((e.target as HTMLElement).closest('button')) return
+  // 「清空」按钮和右侧箭头是点按钮，不是拖面板：按在这些地方不该改高度
+  if ((e.target as HTMLElement).closest('button, .h-chev')) return
   // 基准取"此刻真实渲染高度"而不是 height：内容自适应时后者是上限 260，
   // 实际可能只有 200，用它当基准会让面板在开始拖的一瞬间跳一下
   const real = listEl.value?.getBoundingClientRect().height ?? height.value
@@ -336,6 +385,7 @@ onBeforeUnmount(() => {
         class="row done"
         :class="{ failed: !!rec.error, canceled: !!rec.canceled && !rec.error }"
         :title="recordTitle(rec)"
+        @contextmenu.prevent="openRowMenu($event, rec)"
       >
         <span class="badge" :class="rec.direction">
           <el-icon>
@@ -367,6 +417,15 @@ onBeforeUnmount(() => {
         还没有上传 / 下载记录
       </div>
     </div>
+
+    <FileContextMenu
+      :visible="ctxVisible"
+      :x="ctxX"
+      :y="ctxY"
+      :items="ctxItems"
+      @pick="onCtxPick"
+      @close="ctxVisible = false"
+    />
   </section>
 </template>
 
@@ -484,6 +543,9 @@ onBeforeUnmount(() => {
   font-size: var(--icon-xs);
   color: var(--text-3);
   flex: none;
+  /* 展开时整条标题栏是拖拽手柄（ns-resize），但箭头是"点一下收起"的按钮，
+     光标必须跟着动作走，不然鼠标落上去显示上下箭头，看着像能拖 */
+  cursor: pointer;
   transition: transform 0.15s ease;
 }
 

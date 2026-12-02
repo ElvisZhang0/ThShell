@@ -4,6 +4,7 @@ import {
   Box,
   Coin,
   DocumentCopy,
+  Download,
   Files,
   FolderOpened,
   Grid,
@@ -11,9 +12,12 @@ import {
   Loading,
   Refresh,
   Search,
+  Upload,
   VideoPause
 } from '@element-plus/icons-vue'
 import OpIcon from './OpIcon.vue'
+import DataRootDialog from './DataRootDialog.vue'
+import RegistryDialog from './RegistryDialog.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { Tab } from '../stores/app'
 import { cleanError } from '../stores/app'
@@ -27,6 +31,7 @@ import type {
   DockerLogState,
   DockerNetwork,
   DockerOverview,
+  DockerRegistryConfig,
   DockerVolume
 } from '../../electron/types'
 
@@ -50,6 +55,26 @@ const error = ref('')
 const loadedAt = ref(0)
 
 const overview = ref<DockerOverview | null>(null)
+const dataRootVisible = ref(false)
+const registryVisible = ref(false)
+// 概览里只显示摘要，配置详情由对话框读取；读不到时安安静静显示「未读取」，不打扰用户
+const registryCfg = ref<DockerRegistryConfig | null>(null)
+const registrySummary = computed(() => {
+  const cfg = registryCfg.value
+  if (!cfg) return '未读取'
+  const parts: string[] = []
+  if (cfg.mirrors.length) parts.push(`加速器 ${cfg.mirrors.length}`)
+  if (cfg.insecure.length) parts.push(`不安全仓库 ${cfg.insecure.length}`)
+  return parts.length ? parts.join(' · ') : '未配置'
+})
+const registrySummaryDetail = computed(() => {
+  const cfg = registryCfg.value
+  if (!cfg) return ''
+  return [
+    ...cfg.mirrors.map((v) => `加速器 ${v}`),
+    ...cfg.insecure.map((v) => `不安全仓库 ${v}`)
+  ].join('\n')
+})
 const containers = ref<DockerContainer[]>([])
 const images = ref<DockerImage[]>([])
 const networks = ref<DockerNetwork[]>([])
@@ -67,6 +92,29 @@ const sessionId = () => props.tab.sessionId
 
 /* ---------------- 数据加载 ---------------- */
 
+/** 概览摘要用：仓库配置读不到就保持「未读取」，不弹错 */
+async function loadRegistryConfig() {
+  const sid = sessionId()
+  if (!sid) return
+  try {
+    registryCfg.value = await window.api.docker.registryConfigRead(sid)
+  } catch {
+    registryCfg.value = null
+  }
+}
+
+/** 仓库配置写完且 Docker 已重启：刷新摘要和引擎信息（data-root 等没动，但容器状态变了） */
+async function onRegistryChanged() {
+  void loadRegistryConfig()
+  const sid = sessionId()
+  if (!sid) return
+  try {
+    overview.value = await window.api.docker.overview(sid)
+  } catch {
+    /* 重启瞬间 Docker 可能还没起来，下次刷新会补上 */
+  }
+}
+
 async function loadAll(quiet = false) {
   const sid = sessionId()
   if (!sid) return
@@ -75,6 +123,7 @@ async function loadAll(quiet = false) {
   try {
     overview.value = await window.api.docker.overview(sid)
     containers.value = await window.api.docker.containers(sid)
+    void loadRegistryConfig()
     loadedAt.value = Date.now()
     // 其余子页按需加载，别在打开页面时就跑 5 条命令
     await loadSub(sub.value, true)
@@ -101,6 +150,7 @@ async function loadSub(key: TabKey, force = false) {
     } else {
       overview.value = await window.api.docker.overview(sid)
       compose.value = await window.api.docker.compose(sid)
+      void loadRegistryConfig()
     }
     if (key !== 'overview') overview.value = await window.api.docker.overview(sid)
     if (force) loadedAt.value = Date.now()
@@ -160,6 +210,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopTimer()
   stopLogFollow()
+  if (imageRefreshTimer) clearTimeout(imageRefreshTimer)
+  if (searchTimer) window.clearTimeout(searchTimer)
   unsubs.forEach((off) => off())
   window.removeEventListener('selectionchange', onSelectionChange)
   window.removeEventListener('keydown', onLogKeydown, true)
@@ -303,6 +355,92 @@ function openShell(c: DockerContainer) {
 const logVisible = ref(false)
 const logLines = ref<string[]>([])
 const logText = computed(() => logLines.value.join('\n'))
+
+/* ---- 日志搜索：无搜索词时保持整段 <pre>，不额外造上万个 DOM 节点 ---- */
+const logQuery = ref('')
+const logHitIndex = ref(-1)
+let searchTimer: number | undefined
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+/** 命中位置按「行号 + 行内偏移」记，跳下一条时直接对应到渲染出来的 mark */
+const logHits = computed(() => {
+  const needle = logQuery.value.trim().toLowerCase()
+  if (!needle) return [] as { line: number; start: number }[]
+  const hits: { line: number; start: number }[] = []
+  logLines.value.forEach((line, lineNo) => {
+    const lower = line.toLowerCase()
+    let from = 0
+    let at = lower.indexOf(needle, from)
+    while (at >= 0) {
+      hits.push({ line: lineNo, start: at })
+      from = at + needle.length
+      at = lower.indexOf(needle, from)
+    }
+  })
+  return hits
+})
+
+/** 日志内容先转义再包 <mark>，绝不能把日志当 HTML 渲染 */
+const logMarkup = computed(() => {
+  const needle = logQuery.value.trim()
+  const lower = needle.toLowerCase()
+  return logLines.value.map((line) => {
+    if (!lower) return escapeHtml(line)
+    const lineLower = line.toLowerCase()
+    let html = ''
+    let from = 0
+    let at = lineLower.indexOf(lower, from)
+    while (at >= 0) {
+      html += escapeHtml(line.slice(from, at))
+      html += `<mark class="log-hit">${escapeHtml(line.slice(at, at + needle.length))}</mark>`
+      from = at + needle.length
+      at = lineLower.indexOf(lower, from)
+    }
+    return html + escapeHtml(line.slice(from))
+  })
+})
+
+function clearHitHighlight() {
+  logEl()?.querySelectorAll('.log-hit.current').forEach((el) => el.classList.remove('current'))
+}
+
+async function gotoHit(delta: number) {
+  const hits = logHits.value
+  if (!hits.length) return
+  const next = ((logHitIndex.value + delta) % hits.length + hits.length) % hits.length
+  logHitIndex.value = next
+  await nextTick()
+  const box = logEl()
+  const marks = box?.querySelectorAll('.log-hit')
+  if (!box || !marks?.length || !marks[next]) return
+  marks.forEach((m, i) => m.classList.toggle('current', i === next))
+  const target = marks[next] as HTMLElement
+  // 手动滚，不用 scrollIntoView：后者会把整个弹窗一起带跑
+  const top =
+    target.getBoundingClientRect().top -
+    box.getBoundingClientRect().top +
+    box.scrollTop -
+    box.clientHeight / 2
+  box.scrollTop = Math.max(0, top)
+}
+
+watch(logQuery, (query) => {
+  logHitIndex.value = -1
+  clearHitHighlight()
+  if (searchTimer) window.clearTimeout(searchTimer)
+  if (!query.trim()) return
+  searchTimer = window.setTimeout(() => {
+    void gotoHit(1)
+  }, 150)
+})
+
 const logTarget = ref<DockerContainer | null>(null)
 const logTail = ref(300)
 const logLoading = ref(false)
@@ -406,7 +544,7 @@ async function copyText(text: string, tip: string) {
 }
 
 async function copyAllLogs() {
-  await copyText(logText.value, `已复制全部日志（${logLines.value.length} 行）`)
+  await copyText(logText.value, '复制成功')
 }
 
 /**
@@ -415,11 +553,34 @@ async function copyAllLogs() {
  */
 function onLogKeydown(event: KeyboardEvent) {
   if (!logVisible.value) return
-  if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return
+  const target = event.target instanceof HTMLElement ? event.target : null
+
+  // 搜索框里回车 = 下一条，Shift+Enter = 上一条
+  if (
+    target?.closest('.log-search') &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    event.key === 'Enter'
+  ) {
+    event.preventDefault()
+    void gotoHit(event.shiftKey ? -1 : 1)
+    return
+  }
+
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+  // Ctrl+F 聚焦日志搜索框，不走浏览器自带的页面查找
+  if (event.key.toLowerCase() === 'f') {
+    event.preventDefault()
+    const input = document.querySelector('.log-search input') as HTMLInputElement | null
+    input?.focus()
+    input?.select()
+    return
+  }
+  if (event.shiftKey) return
   // Ctrl+A 只圈日志区：浏览器默认全选作用于整个文档，会把侧边栏、标签栏的
   // 界面文字一起选进来，Ctrl+C 连 UI 文案一起复制。输入框里不抢（另有含义）。
   if (event.key.toLowerCase() === 'a') {
-    const target = event.target instanceof HTMLElement ? event.target : null
     if (
       target &&
       (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
@@ -440,7 +601,7 @@ function onLogKeydown(event: KeyboardEvent) {
   if (!logSelectionActive()) return
   event.preventDefault()
   const text = window.getSelection()?.toString() ?? ''
-  void copyText(text, `已复制 ${text.split('\n').length} 行日志`)
+  void copyText(text, '复制成功')
 }
 
 /** 开一条 docker logs -f 跟随流。tail：首开/手动刷新/换档位传 logTail；断线重连接续传 0 */
@@ -586,6 +747,8 @@ async function reloadLogs() {
 
 async function openLogs(c: DockerContainer) {
   logTarget.value = c
+  logQuery.value = ''
+  logHitIndex.value = -1
   logVisible.value = true
   logPinned.value = true
   await startLogFollow(logTail.value, false)
@@ -707,6 +870,120 @@ async function pullImage() {
     ElMessage.error(cleanError(err))
   } finally {
     pulling.value = false
+  }
+}
+
+/**
+ * 镜像导出：docker save → 下载 tar。
+ * 默认文件名要过滤 Windows 非法字符（repo:tag 里的冒号、仓库名里的斜杠）。
+ * 大镜像可能几百 MB ~ 几 GB，进度统一走底部「传输」列表，这里只管选路径和报错。
+ *
+ * 导入/导出可并发：主进程每条 IPC 各自开 exec 通道和 SFTP 传输（按 transferId 区分），
+ * 界面这边只登记"有哪些任务在跑"用于显示计数，不再拿一个布尔把按钮全锁死。
+ */
+const imageTasks = ref(new Set<string>())
+const exportingRefs = ref(new Map<string, number>())
+let imageTaskSeq = 0
+
+const imageTaskCount = computed(() => imageTasks.value.size)
+/** 每个镜像单独记数：同一个镜像同时导出两次也能正确显示"进行中" */
+function imageExporting(ref0: string) {
+  return (exportingRefs.value.get(ref0) ?? 0) > 0
+}
+
+function addTask(id: string) {
+  const next = new Set(imageTasks.value)
+  next.add(id)
+  imageTasks.value = next
+}
+
+function removeTask(id: string) {
+  const next = new Set(imageTasks.value)
+  next.delete(id)
+  imageTasks.value = next
+}
+
+function addExport(ref0: string) {
+  const next = new Map(exportingRefs.value)
+  next.set(ref0, (next.get(ref0) ?? 0) + 1)
+  exportingRefs.value = next
+}
+
+function removeExport(ref0: string) {
+  const next = new Map(exportingRefs.value)
+  const n = (next.get(ref0) ?? 0) - 1
+  if (n <= 0) next.delete(ref0)
+  else next.set(ref0, n)
+  exportingRefs.value = next
+}
+
+/** 多个导入同时结束时，刷新合并成一次，避免几个请求互相盖列表 */
+let imageRefreshTimer: ReturnType<typeof setTimeout> | undefined
+function scheduleImageRefresh(sid: string) {
+  if (imageRefreshTimer) clearTimeout(imageRefreshTimer)
+  imageRefreshTimer = setTimeout(() => {
+    imageRefreshTimer = undefined
+    if (sessionId() !== sid) return
+    void (async () => {
+      try {
+        await loadSub('images', true)
+        overview.value = await window.api.docker.overview(sid)
+      } catch {
+        /* 单个任务的失败已经各自提示过，这里不再刷一条 */
+      }
+    })()
+  }, 400)
+}
+
+async function exportImage(img: DockerImage) {
+  const sid = sessionId()
+  const ref0 = `${img.repository}:${img.tag}`
+  if (!sid) return
+  const name = `${ref0.replace(/[\\/:*?"<>|]/g, '_')}.tar`
+  const localPath = await window.api.dialog.pickSave(name)
+  if (!localPath) return
+  const taskId = `export-${++imageTaskSeq}`
+  addTask(taskId)
+  addExport(ref0)
+  try {
+    const done = await window.api.docker.imageExport(sid, ref0, localPath)
+    if (done) ElMessage.success(`镜像已导出：${localPath}`)
+    else ElMessage.info('已取消导出')
+  } catch (err) {
+    ElMessage.error(cleanError(err))
+  } finally {
+    removeExport(ref0)
+    removeTask(taskId)
+  }
+}
+
+/** 镜像导入：本地 tar → 上传 → docker load。多选时每个文件各起一条任务、并发跑 */
+async function importImage() {
+  const sid = sessionId()
+  if (!sid) return
+  const paths = await window.api.dialog.pickFiles([
+    { name: 'Docker 镜像包', extensions: ['tar'] },
+    { name: '所有文件', extensions: ['*'] }
+  ])
+  if (!paths.length) return
+  await Promise.all(paths.map((p) => importOne(sid, p)))
+}
+
+async function importOne(sid: string, localPath: string) {
+  const taskId = `import-${++imageTaskSeq}`
+  addTask(taskId)
+  try {
+    const out = await window.api.docker.imageImport(sid, localPath)
+    if (!out) {
+      ElMessage.info('已取消导入')
+      return
+    }
+    ElMessage.success(`镜像导入完成：${out.split('\n').pop() || ''}`)
+    scheduleImageRefresh(sid)
+  } catch (err) {
+    ElMessage.error(cleanError(err))
+  } finally {
+    removeTask(taskId)
   }
 }
 
@@ -892,6 +1169,9 @@ function reload() {
         <el-button size="small" type="primary" plain :loading="pulling" @click="pullImage">
           拉取
         </el-button>
+        <el-button class="image-import" size="small" :icon="Upload" @click="importImage">
+          导入<span v-if="imageTaskCount" class="task-count">{{ imageTaskCount }}</span>
+        </el-button>
       </template>
     </div>
 
@@ -1014,6 +1294,19 @@ function reload() {
           <span class="c-size">{{ img.size }}</span>
           <span class="c-age">{{ img.created }}</span>
           <span class="c-act">
+            <el-tooltip
+              :content="imageExporting(`${img.repository}:${img.tag}`) ? '导出中，可继续并行导出' : '导出镜像（docker save）'"
+              :show-after="400"
+            >
+              <button
+                class="op op-export"
+                :class="{ busy: imageExporting(`${img.repository}:${img.tag}`) }"
+                @click="exportImage(img)"
+              >
+                <el-icon><Download /></el-icon>
+              </button>
+            </el-tooltip>
+            <span class="op-sep" />
             <el-tooltip content="删除镜像" :show-after="400">
               <button class="op del" @click="removeImage(img)"><OpIcon name="remove" /></button>
             </el-tooltip>
@@ -1083,7 +1376,16 @@ function reload() {
             <div class="kv"><span class="k">内核</span><span class="v mono">{{ overview?.info.kernelVersion || '—' }}</span></div>
             <div class="kv"><span class="k">架构</span><span class="v mono">{{ overview?.info.architecture || '—' }}</span></div>
             <div class="kv"><span class="k">存储驱动</span><span class="v mono">{{ overview?.info.driver || '—' }}</span></div>
-            <div class="kv"><span class="k">数据目录</span><span class="v mono truncate" :title="overview?.info.rootDir">{{ overview?.info.rootDir || '—' }}</span></div>
+            <div class="kv">
+              <span class="k">数据目录</span>
+              <span class="v mono truncate" :title="overview?.info.rootDir">{{ overview?.info.rootDir || '—' }}</span>
+              <button class="kv-act" :disabled="!sessionId()" @click="dataRootVisible = true">修改</button>
+            </div>
+            <div class="kv registry-config">
+              <span class="k">仓库配置</span>
+              <span class="v mono truncate" :title="registrySummaryDetail">{{ registrySummary }}</span>
+              <button class="kv-act" :disabled="!sessionId()" @click="registryVisible = true">修改</button>
+            </div>
             <div class="kv"><span class="k">CPU / 内存</span><span class="v">{{ overview?.info.cpus || 0 }} 核 / {{ gb(overview?.info.memoryTotal || 0) }}</span></div>
             <div class="kv"><span class="k">Swarm</span><span class="v">{{ overview?.info.swarm ? '已启用' : '未启用' }}</span></div>
             <div v-if="overview?.info.warnings" class="kv">
@@ -1169,8 +1471,23 @@ function reload() {
           刷新
         </el-button>
       </div>
+      <div class="log-search">
+        <el-input
+          v-model="logQuery"
+          size="small"
+          class="search-input"
+          placeholder="搜索日志，回车跳下一条（Ctrl+F）"
+          clearable
+        />
+        <span class="mono hit-count">
+          {{ logQuery.trim() ? (logHits.length ? `${logHitIndex + 1}/${logHits.length}` : '无匹配') : '' }}
+        </span>
+        <button class="hit-nav" title="上一条（Shift+Enter）" :disabled="!logHits.length" @click="gotoHit(-1)">↑</button>
+        <button class="hit-nav" title="下一条（Enter）" :disabled="!logHits.length" @click="gotoHit(1)">↓</button>
+      </div>
       <div class="log-wrap">
-        <pre class="log-body mono" @scroll="onLogScroll">{{ logText || '（没有输出）' }}</pre>
+        <pre v-if="!logQuery.trim()" class="log-body mono" @scroll="onLogScroll">{{ logText || '（没有输出）' }}</pre>
+        <pre v-else class="log-body mono" @scroll="onLogScroll"><template v-if="!logMarkup.length">（没有输出）</template><template v-for="(line, i) in logMarkup" :key="i"><span v-html="line"></span>{{ i < logMarkup.length - 1 ? '\n' : '' }}</template></pre>
         <button v-if="!logPinned" class="log-jump" @click="jumpToBottom">↓ 跳到最新</button>
       </div>
     </el-dialog>
@@ -1198,6 +1515,14 @@ function reload() {
         </details>
       </template>
     </el-dialog>
+
+    <DataRootDialog
+      v-model="dataRootVisible"
+      :session-id="sessionId()"
+      :current-root="overview?.info.rootDir || ''"
+      @changed="reload"
+    />
+    <RegistryDialog v-model="registryVisible" :session-id="sessionId()" @changed="onRegistryChanged" />
   </div>
 </template>
 
@@ -1317,6 +1642,38 @@ function reload() {
   padding: 0 12px;
   border-bottom: 1px solid var(--border-soft);
   background: var(--bg-panel);
+}
+
+/* 镜像任务并发计数：按钮本身保持可点，数字只是告诉用户当前有几条在跑 */
+.image-import .task-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  margin-left: 6px;
+  padding: 0 3px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 10px;
+  line-height: 1;
+}
+
+/* 正在导出的行给个小圆点；不禁用按钮，同一个镜像可以再导一份到别的路径 */
+.op-export.busy {
+  position: relative;
+  color: var(--accent);
+}
+.op-export.busy::after {
+  content: '';
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 
 .seg {
@@ -1750,6 +2107,26 @@ function reload() {
   word-break: break-word;
 }
 
+.kv-act {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.kv-act:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.kv-act:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .kv.block {
   flex-direction: column;
   gap: 4px;
@@ -1914,6 +2291,43 @@ function reload() {
   }
 }
 
+.log-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px 6px;
+  color: var(--text-3);
+}
+.log-search .search-input {
+  width: 280px;
+}
+.log-search .hit-count {
+  min-width: 56px;
+  color: var(--text-3);
+  font-size: 11px;
+  text-align: right;
+}
+.hit-nav {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.hit-nav:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.hit-nav:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
 .log-wrap {
   position: relative;
 }
@@ -1941,6 +2355,17 @@ function reload() {
   /* 深色底上浏览器默认的浅蓝选区会把字吃掉；纯色比带 alpha 的写法在各版本更稳 */
   background: #2563eb;
   color: #fff;
+}
+
+.log-hit {
+  border-radius: 2px;
+  background: #f5c542;
+  color: #0b0f15;
+}
+.log-hit.current {
+  background: #ff7a45;
+  color: #fff;
+  outline: 1px solid #fff;
 }
 
 /* 用户上翻看历史时浮出来，点一下回到底部继续跟随 */
