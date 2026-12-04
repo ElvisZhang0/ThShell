@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { DockerDataRootStep } from '../../electron/types'
+import StepFlow, { type FlowStep } from './StepFlow.vue'
 
 const props = defineProps<{
   modelValue: boolean
@@ -18,13 +19,17 @@ const visible = computed({
   set: (v: boolean) => emit('update:modelValue', v)
 })
 
-const STEPS = [
-  { key: 'check', label: '检查权限与路径' },
-  { key: 'backup', label: '备份 daemon.json' },
-  { key: 'stop', label: '停止 Docker 服务' },
-  { key: 'migrate', label: '迁移数据目录' },
+/**
+ * 步骤条上只放短标题：7 个步骤挤在 570px 的弹窗里，每格只有 70px 出头，
+ * 写全称（「检查权限与路径」）一定会折行。详细说明放在下面的日志里。
+ */
+const STEPS: FlowStep[] = [
+  { key: 'check', label: '检查环境' },
+  { key: 'backup', label: '备份配置' },
+  { key: 'stop', label: '停止服务' },
+  { key: 'migrate', label: '迁移数据' },
   { key: 'write', label: '写入配置' },
-  { key: 'start', label: '启动 Docker 服务' },
+  { key: 'start', label: '启动服务' },
   { key: 'verify', label: '校验结果' }
 ]
 
@@ -42,7 +47,8 @@ onMounted(() => {
   // 多个连接同时在操作时不串台：只收本会话的回执
   offStep = window.api.docker.onDataRootStep((p: DockerDataRootStep) => {
     if (p.sessionId !== props.sessionId) return
-    currentStep.value = p.step
+    // done / rollback 只是收尾回执，不在步骤条里；让它们参与索引会让进度跳格
+    if (STEPS.some((s) => s.key === p.step)) currentStep.value = p.step
     logLines.value.push(p.message)
   })
 })
@@ -64,6 +70,8 @@ watch(
 
 const stepIndex = computed(() => STEPS.findIndex((s) => s.key === currentStep.value))
 const canSubmit = computed(() => !!newRoot.value.trim() && ack.value && !busy.value)
+/** 已经改成功了：按钮换成单个「完成」，输入区一起锁住 */
+const done = computed(() => state.value === 'ok')
 
 async function apply() {
   if (!canSubmit.value) return
@@ -111,13 +119,13 @@ async function apply() {
           v-model="newRoot"
           size="small"
           placeholder="如 /data/docker 或 /mnt/disk2/docker"
-          :disabled="busy"
+          :disabled="busy || done"
         />
         <div class="dr-tip">必须是绝对路径、目标目录不能已有数据。旧目录不会被删除。</div>
       </div>
     </div>
 
-    <el-checkbox v-model="migrate" size="small" :disabled="busy">
+    <el-checkbox v-model="migrate" size="small" :disabled="busy || done">
       把现有镜像、容器、卷迁移到新目录（推荐）
     </el-checkbox>
 
@@ -126,32 +134,29 @@ async function apply() {
       若任一步失败，会自动恢复 daemon.json 备份并重新启动服务。
     </div>
 
-    <ol v-if="busy || logLines.length" class="dr-steps">
-      <li
-        v-for="(s, i) in STEPS"
-        :key="s.key"
-        :class="{
-          done: state === 'ok' || (stepIndex >= 0 && i < stepIndex),
-          active: busy && i === stepIndex,
-          skipped: s.key === 'migrate' && !migrate
-        }"
-      >
-        {{ s.label }}
-        <span v-if="s.key === 'migrate' && !migrate" class="skip-note">已跳过</span>
-      </li>
-    </ol>
-
-    <pre v-if="logLines.length" class="dr-log mono">{{ logLines.join('\n') }}</pre>
+    <StepFlow
+      v-if="busy || logLines.length"
+      :steps="STEPS"
+      :current="currentStep"
+      :state="state"
+      :skipped="migrate ? [] : ['migrate']"
+      :log="logLines"
+    />
 
     <div class="dr-footer">
-      <el-checkbox v-model="ack" size="small" :disabled="busy">
+      <el-checkbox v-if="!done" v-model="ack" size="small" :disabled="busy">
         我已了解该操作会重启 Docker 服务
       </el-checkbox>
       <div class="grow" />
-      <el-button size="small" :disabled="busy" @click="visible = false">取消</el-button>
-      <el-button size="small" type="primary" :loading="busy" :disabled="!canSubmit" @click="apply">
-        开始修改
-      </el-button>
+      <template v-if="done">
+        <el-button size="small" type="primary" @click="visible = false">完成</el-button>
+      </template>
+      <template v-else>
+        <el-button size="small" :disabled="busy" @click="visible = false">取消</el-button>
+        <el-button size="small" type="primary" :loading="busy" :disabled="!canSubmit" @click="apply">
+          开始修改
+        </el-button>
+      </template>
     </div>
   </el-dialog>
 </template>
@@ -199,52 +204,6 @@ async function apply() {
   color: var(--text-2);
   font-size: 12px;
   line-height: 1.6;
-}
-.dr-steps {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 5px;
-  margin: 12px 0;
-  padding: 0;
-  list-style: none;
-}
-.dr-steps li {
-  padding: 5px 7px;
-  border: 1px solid var(--border-soft);
-  border-radius: 5px;
-  color: var(--text-3);
-  font-size: 11px;
-  white-space: nowrap;
-}
-.dr-steps li.done {
-  border-color: color-mix(in srgb, var(--success) 35%, transparent);
-  color: var(--success);
-}
-.dr-steps li.active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.dr-steps li.skipped {
-  opacity: 0.5;
-}
-.skip-note {
-  margin-left: 3px;
-  font-size: 10px;
-}
-.dr-log {
-  max-height: 150px;
-  margin: 0 0 12px;
-  padding: 9px 11px;
-  overflow: auto;
-  border-radius: 6px;
-  background: var(--bg-base);
-  color: var(--text-2);
-  font-size: 11px;
-  line-height: 1.6;
-  white-space: pre-wrap;
-  word-break: break-all;
-  user-select: text;
 }
 .dr-footer {
   display: flex;

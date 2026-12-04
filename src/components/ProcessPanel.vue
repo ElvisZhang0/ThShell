@@ -327,7 +327,7 @@ async function kill(row: ProcRow, force: boolean) {
     <!-- htop 没装：按发行版给命令，直接复制就能贴到终端里跑 -->
     <div v-if="snap && !htop?.available" class="htop-tip">
       <span class="tip-text">
-        这台机器没有 htop<template v-if="htop?.os">（{{ htop.os }}）</template>，下面这张表是内置采集的。
+        这台机器没有 htop<template v-if="htop?.os">（{{ htop.os }}）</template>，下面这张表由应用直接读取。
         想要完整 htop：
       </span>
       <code class="mono">{{ htop?.install }}</code>
@@ -419,8 +419,12 @@ async function kill(row: ProcRow, force: boolean) {
           </span>
           <span class="c-cmd mono truncate" :title="r.cmd">{{ r.cmd }}</span>
           <span class="c-act">
-            <button class="act" title="结束进程（SIGTERM）" @click="kill(r, false)">结束</button>
-            <button class="act danger" title="强制杀死（SIGKILL）" @click="kill(r, true)">强杀</button>
+            <el-tooltip content="结束进程（SIGTERM，给它收尾的机会）" placement="top" :show-after="400">
+              <button class="act" @click="kill(r, false)">结束</button>
+            </el-tooltip>
+            <el-tooltip content="强制杀死（SIGKILL，进程无法拦截）" placement="top" :show-after="400">
+              <button class="act danger" @click="kill(r, true)">强杀</button>
+            </el-tooltip>
           </span>
         </div>
         <div v-if="!shown.length" class="empty">没有匹配的进程</div>

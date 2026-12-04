@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive } from 'vue'
+import { computed, reactive, ref, watch } from 'vue'
 import {
   Box,
   Cpu,
@@ -22,11 +22,38 @@ import ProcessPanel from './ProcessPanel.vue'
 import SystemPanel from './SystemPanel.vue'
 import ServicePanel from './ServicePanel.vue'
 import DockerPanel from './DockerPanel.vue'
+import SudoDialog from './SudoDialog.vue'
 
 const props = defineProps<{ tab: Tab }>()
 const store = useAppStore()
 
 const isLocal = computed(() => props.tab.kind === 'local')
+
+/* ---------------- sudo 授权 ---------------- */
+
+const sudoOpen = ref(false)
+/** 远端本身就是 root：这颗按钮没有意义，整个藏掉 */
+const sudoIsRoot = ref(false)
+/** 本会话是否已经交过密码：只影响按钮文案，真正的权限每次都问远端 */
+const sudoGranted = ref(false)
+
+watch(
+  () => [props.tab.sessionId, props.tab.status] as const,
+  async () => {
+    sudoOpen.value = false
+    sudoGranted.value = false
+    sudoIsRoot.value = false
+    if (isLocal.value || props.tab.status !== 'connected' || !props.tab.sessionId) return
+    try {
+      const st = await window.api.ssh.sudoState(props.tab.sessionId)
+      sudoIsRoot.value = st.isRoot
+      sudoGranted.value = st.granted
+    } catch {
+      // 探测失败就当非 root：宁可多显示一个按钮，也别把真要提权的机器藏掉入口
+    }
+  },
+  { immediate: true }
+)
 
 const views: { key: ViewKind; label: string; icon: typeof Monitor }[] = [
   { key: 'terminal', label: '终端', icon: Monitor },
@@ -107,6 +134,27 @@ function spinning(kind: ViewKind): boolean {
       <div class="pane-sub mono truncate">{{ tab.subtitle }}</div>
 
       <div class="pane-ops">
+        <!-- 云主机默认账号的 sudo 往往要密码，没这个入口就只能看着「没有免密 sudo」的红字。
+             root 会话直接不显示：点进去也只会看到「当前账号就是 root，不需要 sudo 密码」。 -->
+        <el-tooltip
+          v-if="!isLocal && live && !sudoIsRoot"
+          :content="
+            sudoGranted
+              ? '已授权（15 分钟内有效，过期后再点一次）'
+              : '这台机器的 sudo 需要密码时，在这里授权一次'
+          "
+          placement="bottom"
+          :show-after="400"
+        >
+          <el-button
+            size="small"
+            text
+            :class="['sudo-btn', { on: sudoGranted }]"
+            @click="sudoOpen = true"
+          >
+            {{ sudoGranted ? '已提权' : '提权' }}
+          </el-button>
+        </el-tooltip>
         <span class="status-text" :class="tab.status">
           {{
             tab.status === 'connected'
@@ -175,6 +223,13 @@ function spinning(kind: ViewKind): boolean {
         </div>
       </div>
     </div>
+
+    <SudoDialog
+      v-if="!isLocal && tab.sessionId"
+      v-model="sudoOpen"
+      :session-id="tab.sessionId"
+      @granted="sudoGranted = true"
+    />
   </div>
 </template>
 
@@ -265,6 +320,22 @@ function spinning(kind: ViewKind): boolean {
 .status-text {
   font-size: 11px;
   color: var(--text-3);
+}
+
+/* 提权是低频操作，平时不抢注意力；授权过之后给个淡淡的绿点提示 */
+.sudo-btn {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.sudo-btn:hover {
+  color: var(--text-1);
+}
+
+.sudo-btn.on {
+  color: var(--success);
 }
 
 .status-text.connected {

@@ -37,10 +37,13 @@ export function formatEta(item: TransferProgress): string {
 }
 
 export function percentOf(item: TransferProgress): number {
+  // 成功就直接 100%：分母是估算的（见 compose-export 的压缩比），按真实比例算会停在
+  // 三成左右然后突然结束，看着像失败了。失败 / 取消仍按实际进度显示，方便看传到哪断的
+  if (item.done && !item.error && !item.canceled) return 100
   if (!item.total) return 0
   const raw = (item.transferred / item.total) * 100
   // 传输中最多显示 99，走满 100 只留到 done，否则大文件会长时间挂着 100% 却没结束
-  return Math.min(item.done ? 100 : 99, Math.floor(raw))
+  return Math.min(99, Math.floor(raw))
 }
 
 export function transferState(item: TransferProgress): string {

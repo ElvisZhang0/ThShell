@@ -204,7 +204,9 @@ async function privilege(exec: ExecFn, sessionId: string): Promise<{ prefix: str
 
   const bad = {
     prefix: '',
-    why: '当前账号不是 root，且没有免密 sudo（远端会等密码，这里等不到）。请用 root 登录，或给该账号配 NOPASSWD。'
+    why:
+      '当前账号不是 root，且没有免密 sudo（远端会等密码，这里等不到）。' +
+      '可以点窗口右上角「提权」输入一次 sudo 密码，或用 root 登录、给该账号配 NOPASSWD。'
   }
   privCache.set(sessionId, bad)
   return bad
@@ -217,7 +219,9 @@ export function clearServiceState(sessionId: string): void {
 const VERB: Record<ServiceAction, string> = {
   start: '启动',
   stop: '停止',
-  restart: '重启'
+  restart: '重启',
+  enable: '设为开机自启',
+  disable: '取消开机自启'
 }
 
 /**

@@ -168,7 +168,7 @@ async function save() {
 
     <div class="about">
       <el-icon><InfoFilled /></el-icon>
-      <span>ThShell v{{ version }} · 基于 Electron + Vue 3 · SSH 由 ssh2 提供</span>
+      <span>ThShell v{{ version }} · 本地直连，数据不经过第三方服务器</span>
     </div>
 
     <template #footer>

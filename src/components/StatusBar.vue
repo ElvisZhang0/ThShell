@@ -67,15 +67,18 @@ const updateChip = computed(() => {
       </span>
       <span v-if="active" class="chip mono">{{ active.subtitle }}</span>
       <span v-if="activeTransfer" class="chip transfer">↑↓ {{ activeTransfer }} 个传输中</span>
-      <button
+      <el-tooltip
         v-if="updateChip"
-        class="chip upd"
-        :class="updateChip.kind"
-        :title="updateChip.kind === 'busy' ? '后台下载进行中，点击查看进度' : '更新包已下载，点击安装'"
-        @click="emit('open-update')"
+        :content="
+          updateChip.kind === 'busy' ? '后台下载进行中，点击查看进度' : '更新包已下载，点击安装'
+        "
+        placement="top"
+        :show-after="400"
       >
-        {{ updateChip.text }}
-      </button>
+        <button class="chip upd" :class="updateChip.kind" @click="emit('open-update')">
+          {{ updateChip.text }}
+        </button>
+      </el-tooltip>
     </div>
 
     <div class="right">

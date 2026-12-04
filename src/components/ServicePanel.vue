@@ -134,6 +134,63 @@ function enabledTone(r: ServiceRow): string {
   return ''
 }
 
+/* ---------------- 开机自启 ---------------- */
+
+const bootOn = (r: ServiceRow) => r.enabled === 'enabled' || r.enabled === 'enabled-runtime'
+
+/**
+ * 能一键翻转的只有 enabled ↔ disabled。
+ *
+ * static / indirect / generated 的 unit 没有 [Install] 段，enable 会直接报
+ * “has no installation config”；masked 要先 unmask。这些都不该在这里假装能切。
+ */
+function canToggleBoot(r: ServiceRow): boolean {
+  return r.enabled === 'enabled' || r.enabled === 'enabled-runtime' || r.enabled === 'disabled'
+}
+
+function bootHint(r: ServiceRow): string {
+  if (acting.value === r.name) return '正在切换…'
+  return bootOn(r) ? '已开机自启，点击改为手动启动' : '当前是手动启动，点击改为开机自启'
+}
+
+/**
+ * 切换开机自启。和启动/停止是两件独立的事：
+ * disable 不会停掉正在跑的服务，enable 也不会立刻把它拉起来 —— 提示里要说清，
+ * 否则用户会以为点了「设为自启」服务就该在跑了。
+ */
+async function toggleBoot(r: ServiceRow) {
+  const sid = props.tab.sessionId
+  if (!sid || acting.value) return
+  const on = bootOn(r)
+  try {
+    await ElMessageBox.confirm(
+      on
+        ? `取消 ${r.name} 的开机自启？\n\n正在运行的服务不受影响，只是下次开机不再自动启动。`
+        : `把 ${r.name} 设为开机自启？\n\n下次开机会自动启动它，当前运行状态不变。`,
+      on ? '取消开机自启' : '设为开机自启',
+      {
+        type: 'warning',
+        confirmButtonText: on ? '取消自启' : '设为自启',
+        cancelButtonText: '取消'
+      }
+    )
+  } catch {
+    return
+  }
+
+  acting.value = r.name
+  try {
+    ElMessage.success(await window.api.services.action(sid, r.name, on ? 'disable' : 'enable'))
+    await new Promise((res) => setTimeout(res, 400))
+    await load(true)
+  } catch (err) {
+    ElMessage.error(cleanError(err))
+    await load(true)
+  } finally {
+    acting.value = ''
+  }
+}
+
 /* ---------------- 过滤 / 排序 ---------------- */
 
 const rows = computed(() => snap.value?.rows ?? [])
@@ -238,8 +295,8 @@ const stamp = computed(() =>
     <!-- 没有 systemd：容器 / WSL / sysvinit 机器。说清楚原因，不留白屏 -->
     <div v-if="snap && !snap.systemd.available" class="state">
       <el-icon class="state-icon"><WarningFilled /></el-icon>
-      <h3>这台机器没有 systemd</h3>
-      <p>服务页依赖 <code>systemctl</code>。当前 1 号进程是 <code>{{ snap.systemd.init }}</code>。</p>
+      <h3>这台机器不用 systemd 管理服务</h3>
+      <p>当前 1 号进程是 <code>{{ snap.systemd.init }}</code>，服务列表读不出来。</p>
       <p class="raw mono">{{ snap.systemd.hint }}</p>
       <el-button text :icon="Refresh" @click="hardRefresh">再试一次</el-button>
     </div>
@@ -295,7 +352,19 @@ const stamp = computed(() =>
               <span class="sub mono truncate">{{ stateOf(r).sub }}</span>
             </span>
             <span class="c-boot">
-              <span class="boot" :class="enabledTone(r)" :title="r.enabled || '—'">
+              <!-- 能互相切换的只有 enabled / disabled，直接做成可点的胶囊；
+                   其余状态（static / masked …）保持纯文本，点了也只会报错 -->
+              <el-tooltip v-if="canToggleBoot(r)" :content="bootHint(r)" placement="top" :show-after="400">
+                <button
+                  class="boot boot-btn"
+                  :class="[enabledTone(r), { busy: acting === r.name }]"
+                  :disabled="!!acting"
+                  @click="toggleBoot(r)"
+                >
+                  {{ enabledText(r) }}
+                </button>
+              </el-tooltip>
+              <span v-else class="boot" :class="enabledTone(r)" :title="r.enabled || '—'">
                 {{ enabledText(r) }}
               </span>
             </span>
@@ -305,33 +374,22 @@ const stamp = computed(() =>
               <template v-else>
                 <!-- 日志对任何一行都给：没加载的服务也能翻它历史上跑过的记录，
                      真正的「没有日志」由面板自己说清楚，不在表格上提前拦掉 -->
-                <button class="act log" title="查看启动日志" @click="openLog(r)">日志</button>
+                <el-tooltip content="查看启动日志" placement="top" :show-after="400">
+                  <button class="act log" @click="openLog(r)">日志</button>
+                </el-tooltip>
                 <!-- 只有「已加载」的单元才给动作按钮：未加载的没有真实状态，
                      点下去反而会先被 start 拉起，和用户以为的「重启」不是一回事 -->
                 <button
                   v-if="r.loaded && r.active !== 'active'"
                   class="act go"
-                  title="启动"
                   @click="run(r, 'start')"
                 >
                   启动
                 </button>
-                <button
-                  v-if="r.loaded && r.active === 'active'"
-                  class="act"
-                  title="停止"
-                  @click="run(r, 'stop')"
-                >
+                <button v-if="r.loaded && r.active === 'active'" class="act" @click="run(r, 'stop')">
                   停止
                 </button>
-                <button
-                  v-if="r.loaded"
-                  class="act"
-                  title="重启"
-                  @click="run(r, 'restart')"
-                >
-                  重启
-                </button>
+                <button v-if="r.loaded" class="act" @click="run(r, 'restart')">重启</button>
               </template>
             </span>
           </div>
@@ -604,6 +662,36 @@ const stamp = computed(() =>
 .boot.masked {
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+
+/* 可点的胶囊：常驻一道很淡的边框，和「被依赖 / 已屏蔽 / —」这些纯状态文字分开 ——
+ * 只在 hover 才描边的话，用户永远不知道这一格能点 */
+.boot-btn {
+  border: 1px solid color-mix(in srgb, var(--border-soft) 85%, transparent);
+  cursor: pointer;
+  font-family: inherit;
+  transition: border-color 0.12s, background 0.12s, opacity 0.12s;
+}
+
+.boot-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.boot-btn:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+/* 切换中：呼吸而不是转圈，胶囊宽度只有两三个字，转圈会把它撑开 */
+.boot-btn.busy {
+  animation: bootPulse 1s ease-in-out infinite;
+}
+
+@keyframes bootPulse {
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .c-desc {

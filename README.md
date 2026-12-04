@@ -16,7 +16,7 @@
 | 终端 | xterm.js 多会话标签，256 色、滚屏 8000 行、`Ctrl+F` 搜索；底部快捷命令条：10 条常驻一键 + 69 条运维命令（9 个分组）浮层，悬停看说明 |
 | 本地终端 | 标题栏「终端」按钮（排在「新建连接」左边）或 `Ctrl + 反引号` 打开，**像 IDEA 一样在应用内嵌一个本机 PowerShell**：Windows 按 PowerShell 7 → Windows PowerShell 5.1 → cmd 的顺序挑，只要有 PowerShell 就绝不落到 cmd，副标题写明当前用的是哪一个；类 Unix 用 `$SHELL`。启动时已把编码掰到 UTF-8，中文不乱码。和远程终端共用同一套 xterm（搜索、复制粘贴、主题、字号都一样），可以开多个；本地没有 SSH 那几页，所以不显示「文件 / 监控 / 系统 / 容器」，Linux 快捷命令条也不显示。`exit` 之后屏幕内容保留，能翻着看最后的输出 |
 | SFTP | 本地/远程双栏，单文件与**目录递归下载**（带进度与失败清单），远程文件内置编辑器（UTF-8 / UTF-16 按原编码读写），本地删除走系统回收站 |
-| 远程列表 | 多两列：**权限**（`rw-r--r--`，带 setuid/setgid/sticky 的 `s/S/t/T`）和 **用户 / 组**（`root:root`）；**当前 SSH 用户写不了的整串权限标红**（算的是真实 uid/gid，不是用户名），悬停能看到"为什么红"；窗口变窄时按栏宽先收属主列、再收权限列，不挤文件名 |
+| 远程列表 | 多两列：**权限**（`rw-r--r--`，带 setuid/setgid/sticky 的 `s/S/t/T`）和 **用户 / 组**（`root:root`）；**当前 SSH 用户写不了的整串权限标红**（算的是真实 uid/gid，不是用户名），悬停能看到"为什么红"；窗口变窄时按栏宽先收属主列、再收权限列，不挤文件名。右键远端文件或目录有**「权限与属主…」**：属主 / 属组可搜索可手填，权限按「属主 / 属组 / 其他 × 读 / 写 / 执行」九宫格勾选，八进制框（支持 4 位特殊位）双向同步，目录可勾「应用到子目录和文件」（`chown -R` / `chmod -R`）；命令顺序固定 chown → chmod（chown 会清 setuid），3 位八进制时保留原有 `s/t` 位；**打开时先用 `id -u` 和文件 uid 比一次**：非 root 且不是属主时整窗只读（勾选框、属主下拉、八进制框全部灰掉，页脚标「当前账号没有修改权限」），属主本人能改权限位但改不了属主；`id` 读不到的极简系统不做预判、交给后端报错；只提交真正改过的字段，非 root 账号改权限不会白跑一次 chown；`getfacl` 读到的额外 ACL 条目只读展示，并说明上面改的是基础权限位 |
 | 预览 | 双击按类型分流：**图片**进棋盘格预览（滚轮缩放、适应窗口、1:1）、**PDF** 用 pdf.js 分页渲染、Office 与文本走只读预览、`.log` 走日志查看器、其余交给系统程序；列表按文件类型换**形状 + 颜色**不同的图标，形状负责"是什么"、颜色只给图片/视频/PDF/压缩包这类提醒 |
 | 弹窗窗口态 | 编辑器 / 日志查看器 / 预览三个弹窗的标题栏右上角有**最小化 · 最大化 · 关闭**三颗按钮，语义和主窗口一致：最大化铺满窗口并把内容区一起拉高；最小化**收成右下角一条**（编辑器未保存的内容、PDF 已渲染的页、图片缩放位置都还在），点小条或展开键就地还原 |
 | 日志查看 | 双击 `.log` / `.out` / `messages` 等进**只读**查看器：从文件末尾倒着读，默认最后 200 行、行数可调（50–5000）、可开自动刷新，几百 MB 的日志也秒开；日志不提供编辑 |
@@ -25,9 +25,11 @@
 | 文件剪贴板 | 复制 / 剪切 / 粘贴，四种组合都支持（本地↔本地、远程↔远程、本地上传、远程下载）；同栏走服务端 `cp`/`mv` 不走网络，剪切后源条目淡显 |
 | 传输记录 | 窗口底部一条**可收起**的传输面板：在传的显示进度/速度/剩余时间，传完的留一条记录，写着**文件名、大小、时间、结果，以及「从哪个目录 → 到哪个目录」的完整路径**；记录落盘保存（最多 200 条），重启还在，可一键清空 |
 | 传输控制 | 进行中的任务可以**暂停 / 继续 / 取消**；大文件支持**断点续传**（半成品写 `<目标>.part`，中断后再传自动从它的末尾接着走，不用重头来） |
-| 容器 | 「容器」页签**常驻**（服务器没装 Docker 也在，不再藏起来）：列镜像 / 容器 / 卷，启停、查看日志、进终端。**没装 Docker 时页内直接给一张引导卡**，点「一键安装」按内置离线包装 —— Docker 27.5.1 + Compose v2.39.4，覆盖 x86_64 / aarch64 / armv7l 三种架构，全程不用连外网；预检会先看架构、权限、systemd、端口占用、存储驱动（实测 overlay2 可用性，不可用才退 vfs）。已装旧版（apt / yum / 静态包都算）会先给一行「覆盖安装 / 不安装」让用户选，覆盖前把旧二进制备份到 `/usr/local/bin/.thshell-prev`，失败自动回滚。已装可用时按钮文案变成「重装」 |
+| 容器 | 「容器」页签**常驻**（服务器没装 Docker 也在，不再藏起来）：列镜像 / 容器 / 卷，启停、查看日志、进终端。**没装 Docker 时页内直接给一张引导卡**，点「一键安装」按内置离线包装 —— **每个架构带各自的版本**（x86_64 / aarch64 / armv7l / armv6l 是 Docker 27.5.1，ppc64le / s390x / riscv64 官方只有 29.10.x 就带 29.10.x），Compose 统一 v2.39.4 且七种架构都有包，全程不用连外网；预检会先看架构、权限、init 系统（systemd / OpenRC / SysV / 无 init）、端口占用、存储驱动（实测 overlay2 可用性，不可用才退 vfs）。**没有 systemd 也能装**：OpenRC 写 `/etc/init.d/docker` 走 `rc-update`，SysV 带 LSB 头走 `chkconfig` / `update-rc.d`，两者都没有时用 `nohup` 后台直跑（重启后需重装，预检里会提前说明）。已装旧版（apt / yum / 静态包都算）会先给一行「覆盖安装 / 不安装」让用户选，覆盖前把旧二进制备份到 `/usr/local/bin/.thshell-prev`，失败自动回滚。已装可用时按钮文案变成「重装」。概览页每个 **Compose 项目**右端可以单独导出（**选完保存位置弹窗就关**，导出转后台，进度与暂停 / 取消都在底部「传输」面板，期间照常干别的）：只导定义时打包 compose 文件 + 同目录 `.env` + `MANIFEST.json` + `restore.sh`（目标机 `sh restore.sh` 按原项目名起来）；勾「连同镜像」会 `docker save` 项目用到的镜像一起带走，再打成一份 tar.gz 落 `/tmp`，`wc -c` 拿到**真实包大小**后才按这个分母 SFTP 下载 —— 进度条是真百分比、剩余时间也是准的，不再靠压缩比瞎估（实测压缩率 0.47~1.00，数据库镜像几乎压不动，任何统一系数都是错的）。代价是 `/tmp` 期间要多占一份包，**放不下（或打包被写满）时自动退回 `tar -czf -` 边压边传**，这时总量未知、进度条走条纹只显示已传字节，但导出不会失败。**本地文件比镜像原始总和小，小多少看内容**，所以传输记录里的完成大小和弹窗里「共 X MB（未压缩）」对不上是正常的；记录一律写实际收到的字节。项目是用 docker context 从别的机器部署时（`ConfigFiles` 是 `D:\...` 这种），服务器上没有文件，会自动按运行中的容器反推一份 `docker-compose.generated.yml` 并在弹窗里提前说明。导出的包可以在另一台机器上**一键导入**：Compose 区块右上角「导入项目」选 tar.gz，自动走「上传 → 解包检查 → 还原文件 → 导入镜像 → 启动项目 → 校验容器」六步，目标目录默认沿用包内记录的原路径（没有则 `/opt/<项目名>`，可改）；带镜像的包会先 `docker load` 再 `docker compose -p <原项目名> up -d`，同名容器会被重建、数据卷保留。**这个包不能拿「导入镜像」去 `docker load`** —— 它外层是 tar.gz、但里面是 `files/` + `restore.sh` + `images.tar`，不是 docker save 的格式；选错文件会提前认出来并提示改用「导入项目」，不会再抛 docker 的英文路径错。Compose 项目每行右侧还能直接操作：**启动（`up -d`）/ 重启 / 拉取镜像 / 停止并移除（`down`）**，点行首箭头展开看**每个服务的状态、镜像、端口与日志**（按 `label=com.docker.compose.project` 过滤，服务名取容器标签里的 `com.docker.compose.service`，容器名里的序号会变不适合当标识）；`down` 只传 `-p` 不传 `-f`，配置文件已经不在这台机器时也能把容器和网络收掉。 |
 | 监控 | CPU / 内存 / 根分区 / 网络 实时曲线，负载、进程数、运行时长、Swap |
 | 主题 | 深色 / 浅色一键切换，界面与终端配色同步，设置里点取消会回滚 |
+| 系统服务 | systemd 单元列表（失败 → 运行中 → 其余排序），启动 / 停止 / 重启 / 看 journalctl；**「开机」列可直接点**：`enabled` / `disabled` 的胶囊点一下就走 `systemctl enable/disable`，`static` / `indirect` / `masked` 保持纯文字（那些 `enable` 会直接报错，不能给人可点的错觉）；确认框里写明「不影响当前运行状态，只是下次开机」 |
+| 系统信息 | 一次性快照：发行版、内核、架构、CPU / 内存、磁盘（含 inode）、网卡与网关 DNS、登录会话、定时任务（用户 crontab + `/etc/crontab` + `/etc/cron.d`，`cron` 表达式翻成中文）、**系统防火墙**。防火墙只报「实际在拦流量」的那一层（firewalld → ufw → nftables → iptables），开篇先给一句结论（「入站默认拒绝，已放通 3 项」/「入站默认放通」/「已安装未启用」/「需要 root」）；firewalld 的 zone `target` 与 ufw 的 `default incoming` 都读了，所以「默认全放通、规则只是例外」这种状态不会被漏报。放通规则做成四列表格（动作 / 对象 / 来源 / 依据），服务名自动补端口（`ssh (22/tcp)`、`dhcpv6-client (546/udp)`），富规则拆出「动作 + 来源」。**`ss -tln` 的监听端口和放通规则做了对照**：在听却没放通的口单独标红，防火墙没启用时也照算，措辞换成「一旦启用会立刻断」—— 这是「点一下启用把自己关在门外」的预警，SSH 端口在名单里会再加一句加重提醒。末尾按当前后端给 6 条可复制的配置命令（不做图形化编辑器，改动在终端里执行、自己确认），原始规则默认折叠（最多 40 条；nftables / iptables 只给条数，明细请用 `iptables -S`）。装了但没在用的另一套前端（例如 ufw）单独标一句，避免把「firewalld 停了」误读成「这台机器没有防火墙」 |
 | 安全 | 密码用 Electron `safeStorage`（Windows DPAPI）加密落盘，销毁时清空会话 |
 
 ## 快速开始
@@ -41,16 +43,31 @@ pnpm dev          # 开发模式（Vite HMR + Electron）
 
 ```bash
 pnpm build        # 类型检查 + 渲染层/主进程构建
-pnpm fetch:docker-bin   # 拉取 Docker / Compose 离线安装包（约 440MB，不进仓库）
+pnpm fetch:docker-bin   # 拉取 Docker / Compose 离线安装包（默认架构约 440MB，不进仓库）
 pnpm dist         # 构建并用 electron-builder 出安装包（release/）
 ```
 
-> 内置的六个 Docker 二进制不打进 git，仓库里只有 `resources/docker-bin/manifest.json`
-> （版本 + sha256 + 大小），覆盖 x86_64 / aarch64 / armv7l 三种架构。没跑过
-> `pnpm fetch:docker-bin` 就打包，包里会缺"一键安装 Docker"所需的离线包，界面照常但
-> 安装功能不可用。CI 的打包任务已经带这一步。
+> 内置的 Docker 二进制不打进 git，仓库里只有 `resources/docker-bin/manifest.json`
+> （按架构分列版本 + 地址 + sha256 + 大小）。没跑过 `pnpm fetch:docker-bin` 就打包，
+> 包里会缺"一键安装 Docker"所需的离线包，界面照常但安装功能不可用。CI 的打包任务已经带这一步。
 >
-> ppc64le、s390x、龙芯（loong64）没有可用的官方静态包，这几种架构上预检会直接给出
+> **架构是分层的**：`default` 里的 x86_64 / aarch64 / armv7l 是默认下载（约 440MB）、`pnpm dist`
+> 强制要求的；armv6l / ppc64le / s390x / riscv64 属于按需架构，全下完约 980MB，要用就单独拉：
+>
+> ```bash
+> pnpm fetch:docker-bin --arch s390x          # 只补一个
+> pnpm fetch:docker-bin --all                 # 全架构（内置包从 440MB 涨到约 980MB）
+> ```
+>
+> 一旦这些包躺在 `resources/docker-bin/<arch>/` 下，打包就会把整个目录带进
+> `extraResources`，所以"支持哪些架构"取决于出包机器上下了哪些 —— `pnpm dist` 会打印本次
+> 带了哪些架构、合计多大、哪些没下。
+>
+> **版本也按架构分开**：x86 系留在 Docker 27.5.1（Docker 28+ 收窄了 cgroup v1 支持，
+> CentOS 7 / 麒麟 V10 这批老服务器靠 27.x 才装得上），ppc64le / s390x / riscv64 官方只发了
+> 29.10.x，清单里就各写各的，界面显示和"是否降级"的判断都跟着该架构的版本走。
+>
+> mips64le、龙芯（loong64）、i386 从来没有官方静态包，这几种架构上预检会直接给出
 > 「改用发行版仓库安装」的提示，不提供一键安装。
 
 > **Windows 提示**：如果终端里存在 `ELECTRON_RUN_AS_NODE=1` 环境变量（部分 IDE / 工具链会注入），
@@ -334,15 +351,37 @@ $env:THSHELL_SMOKE=1; pnpm exec electron .
 **默认不跑全量**：一条命令只跑本次改动对应的那一组，失败才是信号，全量留给发版前。
 
 ```bash
-pnpm verify -- local       # 改了什么就跑哪组（例：改了本地终端）
-pnpm verify -- quick bar   # 动了两处就跑两组
-pnpm verify -- -b          # 先 build 再跑（改了源码就该带这个）
-pnpm verify -- --core      # 核心组全跑（发版前用，约 2 分钟）
-pnpm verify -- --layout    # 布局/视觉那批：foot menu jump transfer clip tabs quick monitor sys
-pnpm verify -- --all       # 全跑
-pnpm verify -- -v          # 逐条打印断言（默认只吐失败行）
-pnpm verify -- --list      # 看有哪些组
+pnpm verify -- local            # 改了什么就跑哪组（例：改了本地终端）
+pnpm verify -- quick bar        # 动了两处就跑两组
+pnpm verify -- docker:compose   # 大模块里只跑改动的那一段（见下）
+pnpm verify -- docker:logs,image
+pnpm verify -- -b               # 先 build 再跑（改了源码就该带这个）
+pnpm verify -- --core           # 核心组全跑（发版前用，约 2 分钟）
+pnpm verify -- --layout         # 布局/视觉那批：foot menu jump transfer clip tabs quick monitor sys
+pnpm verify -- --all            # 全跑（含需要真机的 docker / files / metrics）
+pnpm verify -- -v               # 逐条打印断言（默认只吐失败行）
+pnpm verify -- --list           # 看有哪些组、每组能切成哪几段
 ```
+
+**组内分段**：`docker` 这类大模块一个组里塞了安装预检、容器、日志、镜像、概览、
+仓库配置、Compose 导出/导入等九十余项。改一处 Compose 导出却要把日志弹窗也点一遍，四十多秒
+全花在无关功能上。所以支持 `组:段` 语法，只跑改动那一段：
+
+| 分段 | 覆盖 | 需要真机 |
+| --- | --- | --- |
+| `install` | 服务托管（systemd / OpenRC / SysV / 无 init）、预检、内置包、IPC | 否 |
+| `compose` | Compose 导出/导入：清单、恢复脚本、缺失文件、从容器反推、导入编排与目标目录白名单 | 否 |
+| `registry` | 仓库源、daemon.json、data-root 编排 + 概览页上的两个弹窗 | 部分 |
+| `logs` | 日志取法命令 + 日志弹窗（跟随 / 搜索 / 选区 / 右键） | 是 |
+| `image` | 导入导出命令 + 镜像页（行数 / 并发） | 部分 |
+| `engine` | 容器页首屏：安装引导、安装向导 | 是 |
+| `container` | 容器列表：窄窗口、行数、操作图标 | 是 |
+| `overview` / `network` / `volume` / `exec` | 概览页、网络、卷、进容器终端 | 是 |
+
+前置分段会自动带上（`logs` → `container` → `engine`），不用手写一串；段名写错会直接
+报错退出，不会"跑了 0 项还显示 ✓"。纯逻辑分段（`compose` / `install`）1~3 秒跑完，
+不连服务器。
+
 
 裸跑 `pnpm verify` 会直接报"没指定要跑哪组"并退出 —— 这是故意的，避免顺手把十几组
 全跑一遍把真正的失败淹掉。
@@ -863,14 +902,43 @@ $env:THSHELL_SMOKE="quick"; pnpm exec electron .
   - 连不上 GitHub 时错误信息会点明这一步（"GitHub 在国内经常连不上…"），
     否则用户只看到 `fetch failed`，不知道该去改更新源。
 
+## 环境兼容
+
+同一套功能要在 Debian / Ubuntu / CentOS / RHEL / 麒麟 / Alpine 上都能用，代码里有几条固定做法：
+
+- **远端脚本一律包一层 `/bin/sh -c`**（`ssh-manager.ts` 的 `shWrap`）。sshd 是用**登录 shell**
+  去执行 exec 请求的，csh / tcsh / fish 认不得 `export`、`$(...)`、`if … then … elif`，
+  采集脚本会整段语法错，表现成「进程页报错、Docker 装不上」。包一层之后与登录 shell 无关。
+- **提权优先免密，其次弹窗收密码**。`sudo -n` 失败、且错误里明确说要密码时，用本会话内存里的密码
+  走 `sudo -S` 重试一次（密码经通道 stdin 下发，不进 argv、远端 `ps` 看不到）；
+  窗口右上角「提权」就是入口，效果等价于自己在终端里敲一次 `sudo -v`。
+- **服务控制认三种 init**：systemd / OpenRC / SysV（`docker-config.ts` 的 `serviceBranch`），
+  装 Docker、改仓库、迁 data-root 口径一致；认不出来就明确报错，不会写了一半配置再往下走。
+- **不假设 GNU 工具链**：`ps` 没有 `nlwp` 列就换第二种格式解析；`df` 不支持 `-T` 时按列数兼容；
+  `ip` 不认 `-o` 时退回多行输出；装二进制用 `cp + chmod` 而不是 `install`（BusyBox 没有这个 applet）；
+  `tar --no-same-owner` 失败就退回不带选项；`xfs_info` 缺失不当作 `ftype=0`（否则会白白降级 vfs）。
+- **compose 认 v1 与 v2**：`docker compose`（插件）和 `docker-compose`（独立二进制）都能导入、启动 ——
+  后者是 CentOS 7 上用 pip 装的那批。
+- **非 UTF-8 文件只读打开**：内容里出现 U+FFFD 说明不是 UTF-8（多半 GBK），编辑器禁用保存并说明原因，
+  否则保存一次就把整份文件改写成 UTF-8。
+
 ## 已知限制
 
 - 监控页与系统页都依赖 Linux 的 `/proc`（系统页还要 `iproute2` 的 `ip`、`df`、`who`），
   Windows 主机能连、能敲命令，但这两页没有数据（系统页会直接显示「该主机不支持」）。
+- **防火墙**读的是**入站策略**这一层，不是云安全组：阿里云 / 腾讯云的控制台规则这里看不到，
+  两层都要看。非 root 账号读不了 `nftables` / `iptables` 的规则（内核态需要权限），
+  这时栏目会明写「需要 root」而不是显示成「没有规则」；`firewalld` 的精简配置也能读，
+  但没装 `firewalld` / `ufw` 而只用裸 `nft` 规则的极简机器只给条数，不给明细。
+- 防火墙栏目**只读、不改规则**，只按当前后端生成可复制的命令：这是唯一能把自己锁在门外的
+  模块，藏在 GUI 里的风险大于便利 —— 复制到终端里跑，输出自己确认。监听端口只统计 TCP，
+  只听 `127.0.0.1` / `::1` 的不算「未放通」（回环流量不经过防火墙）。docker 用 `-p`
+  发布的端口是直接写 iptables 的，firewalld / ufw 的规则管不到，栏目里单独提示一句。
 - 目录上传/下载都支持递归，但下载不保留 mtime 与权限位（上传走 `fastPut` 会保留）。
 - 内置编辑器只认 UTF-8（含 BOM）和带 BOM 的 UTF-16。**无 BOM 的 UTF-16、GBK/GB18030
   （中文 Windows 的「ANSI」）不支持**：前者的字节分布和二进制没法可靠区分，后者要引入
-  编码转换库。这类文件请在服务器上用 `iconv -f GBK -t UTF-8` 转一下再编辑。
+  编码转换库。这类文件现在会**以只读方式打开并提示**（不再给保存按钮，避免覆写成 UTF-8），
+  要改请先在服务器上 `iconv -f GBK -t UTF-8` 转一下，或下载到本地用支持 GBK 的编辑器。
 - 剪贴板不支持多选（列表本身就是单选）；重复粘贴到同一目录会被拒绝，不会自动生成「副本」命名。
 - 内置编辑器上限 **20MB**（超过 3MB 会提示"可能有点卡"但不拦）。再大的文本请下载后用专门的工具看 ——
   编辑器要把整份内容解成字符串放进窗口，几百 MB 会直接把界面拖死。

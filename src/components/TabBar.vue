@@ -92,7 +92,7 @@ onUnmounted(() => {
       >
         <span class="status-dot" :class="tab.status" />
         <span class="tab-title truncate">{{ tab.title }}</span>
-        <el-icon class="close-btn" @click="close(tab.id, $event)">
+        <el-icon class="close-btn" aria-label="关闭标签页" @click="close(tab.id, $event)">
           <Close />
         </el-icon>
       </div>

@@ -24,6 +24,25 @@ type DataHandler = (payload: { sessionId: string; data: string }) => void
 type StateHandler = (payload: SessionState) => void
 
 /**
+ * 把命令交给 **远端 POSIX sh** 执行，而不是交给登录 shell。
+ *
+ * sshd 收到 exec 请求时，是用**用户配置的登录 shell** 加 `-c` 去跑的。绝大多数
+ * 服务器是 bash/sh/dash，但 csh、tcsh、fish 也不罕见（老 BSD 习惯、开发机自选 shell）。
+ * 那些 shell 认不得 `export X=1`、`$(...)`、`if ... then ... elif`，我们下发的采集脚本
+ * 会整段语法错，表现为「进程页报错、Docker 安装检测全空」——看起来像服务器坏了。
+ *
+ * 包一层 `/bin/sh -c` 之后，脚本永远由 POSIX shell 解析，与登录 shell 无关；
+ * 单引号按 POSIX 规则断开转义，脚本里原有的引号一律原样传进去。
+ */
+export function shWrap(command: string): string {
+  const body = command.replace(/'/g, `'\\''`)
+  return `/bin/sh -c '${body}'`
+}
+
+/** 远端明确在等 sudo 密码时的几种输出 */
+const NEED_PW = /a password is required|no tty present and no askpass|a terminal is required|sudo: 1 incorrect password/i
+
+/**
  * SSH 连接池。
  *
  * 一个 session = 一条 SSH 连接 + 一个交互式 shell + 一个 SFTP 通道。
@@ -244,6 +263,8 @@ export class SshManager {
         try { hop.end() } catch { /* 尽力关 */ }
       }
       this.sessions.delete(sessionId)
+      this.sudoPasswords.delete(sessionId)
+      this.rootFlags.delete(sessionId)
       this.onState({ sessionId, serverId: config.id, status: 'closed' })
     })
     client.on('error', (err: Error) => {
@@ -271,6 +292,26 @@ export class SshManager {
   async exec(sessionId: string, command: string): Promise<ExecResult> {
     const session = this.sessions.get(sessionId)
     if (!session) throw new Error('会话已断开')
+    const first = await this.rawExec(session, shWrap(command))
+
+    /**
+     * 免密 sudo 不通、但用户在本会话里授权过 sudo 密码时，自动带密码重试一次。
+     *
+     * 为什么不一开始就用 `sudo -S`：密码要经 stdin 下发，而绝大多数命令不需要它；
+     * 只在真正失败（sudo 明确说要密码）之后重试，语义最干净 —— 失败时命令一步都没跑，
+     * 重试不存在副作用。密码走通道 stdin，不进 argv，远端 `ps` 看不到。
+     */
+    const pw = this.sudoPasswords.get(sessionId)
+    if (first.code === 0 || !pw) return first
+    const text = `${first.stdout}\n${first.stderr}`
+    if (!NEED_PW.test(text)) return first
+    const retry = withPassword(command)
+    if (retry === command) return first
+    return this.rawExec(session, shWrap(retry), `${pw}\n`)
+  }
+
+  /** 单次 exec，可选把一段文本写进 stdin（sudo 密码、docker login 都用得上） */
+  private rawExec(session: Session, command: string, input?: string): Promise<ExecResult> {
     return new Promise<ExecResult>((resolve, reject) => {
       session.client.exec(command, (err, stream) => {
         if (err) return reject(err)
@@ -293,8 +334,86 @@ export class SshManager {
           stderr += errDecoder.end()
           resolve({ code, stdout, stderr })
         })
+        // 不写 stdin 时要显式关掉，否则 sudo -S 这类读 stdin 的命令会一直等
+        if (input !== undefined) stream.stdin.end(input)
       })
     })
+  }
+
+  /* ------------------------------ sudo 授权 ------------------------------ */
+
+  /**
+   * 本会话的 sudo 密码（只在主进程内存里，断开即删）。
+   * 不落盘、不进日志、不进 argv —— 需要时经通道 stdin 下发。
+   */
+  private sudoPasswords = new Map<string, string>()
+
+  setSudoPassword(sessionId: string, password: string): void {
+    if (password) this.sudoPasswords.set(sessionId, password)
+    else this.sudoPasswords.delete(sessionId)
+  }
+
+  hasSudoPassword(sessionId: string): boolean {
+    return this.sudoPasswords.has(sessionId)
+  }
+
+  /**
+   * 这个会话是不是以 root 登录的（缓存到断开为止）。
+   *
+   * 界面上「提权」按钮只对非 root 有意义：root 自己就是 0 号，再给个入口
+   * 只会让人点进去看到「当前账号就是 root，不需要 sudo 密码」这种废话。
+   * 探测失败一律按「不是 root」处理 —— 宁可多显示一个按钮，也不能把真正
+   * 需要提权的机器藏掉入口。
+   */
+  private rootFlags = new Map<string, boolean>()
+
+  async isRoot(sessionId: string): Promise<boolean> {
+    const cached = this.rootFlags.get(sessionId)
+    if (cached !== undefined) return cached
+    const session = this.sessions.get(sessionId)
+    if (!session) return false
+    let root = false
+    try {
+      const r = await this.rawExec(session, shWrap('id -u'))
+      root = r.code === 0 && r.stdout.trim() === '0'
+    } catch {
+      root = false
+    }
+    this.rootFlags.set(sessionId, root)
+    return root
+  }
+
+  /**
+   * 用一次 `sudo -v` 验证密码并刷新时间戳。
+   * 成功之后 15 分钟内，所有走 `sudo -n` 的功能（服务启停、Docker 安装、改 daemon.json…）
+   * 都能直接过，不需要每条命令都带密码。
+   */
+  async verifySudo(sessionId: string, password: string): Promise<{ ok: boolean; message: string }> {
+    const session = this.sessions.get(sessionId)
+    if (!session) return { ok: false, message: '会话已断开' }
+
+    const who = await this.rawExec(session, shWrap('id -u'))
+    if (who.stdout.trim() === '0') {
+      this.rootFlags.set(sessionId, true)
+      return { ok: true, message: '当前账号就是 root，不需要 sudo 密码' }
+    }
+    const r = await this.rawExec(session, shWrap('sudo -S -p "" -v 2>&1'), `${password}\n`)
+    if (r.code === 0) {
+      this.sudoPasswords.set(sessionId, password)
+      return { ok: true, message: '已授权：15 分钟内可直接执行需要 root 的操作' }
+    }
+    this.sudoPasswords.delete(sessionId)
+    const raw = `${r.stdout}\n${r.stderr}`.trim()
+    if (/incorrect password|Sorry, try again/i.test(raw)) {
+      return { ok: false, message: '密码不正确' }
+    }
+    if (/not in the sudoers|is not allowed to run sudo/i.test(raw)) {
+      return { ok: false, message: '这个账号不在 sudoers 里，拿不到 root 权限' }
+    }
+    if (/requiretty|must have a tty/i.test(raw)) {
+      return { ok: false, message: '这台机器的 sudo 配置了 requiretty，不接受无终端的提权' }
+    }
+    return { ok: false, message: raw.split('\n').filter(Boolean).slice(-2).join(' ') || '授权失败' }
   }
 
   /**
@@ -309,7 +428,7 @@ export class SshManager {
     const session = this.sessions.get(sessionId)
     if (!session) return Promise.reject(new Error('会话已断开'))
     return new Promise<ClientChannel>((resolve, reject) => {
-      session.client.exec(command, (err, stream) => {
+      session.client.exec(shWrap(command), (err, stream) => {
         if (err) reject(err)
         else resolve(stream)
       })
@@ -336,7 +455,7 @@ export class SshManager {
     }
     let closed = false
     let streamRef: { close(): void } | undefined
-    session.client.exec(command, (err, stream) => {
+    session.client.exec(shWrap(command), (err, stream) => {
       if (err) {
         closed = true
         onEnd({ code: -1, error: err.message })
@@ -440,6 +559,9 @@ export class SshManager {
     const session = this.sessions.get(sessionId)
     if (!session) return
     session.intentionalClose = true
+    // 密码只活在这条会话里，断开即销毁
+    this.sudoPasswords.delete(sessionId)
+    this.rootFlags.delete(sessionId)
     try {
       session.shell?.close()
       session.client.end()
@@ -456,6 +578,23 @@ export class SshManager {
   disconnectAll(): void {
     for (const id of [...this.sessions.keys()]) this.disconnect(id)
   }
+}
+
+/**
+ * 把命令里的 sudo 换成「从 stdin 读密码」的形态。
+ *
+ * 我们生成的提权命令一律是 `sudo -n ...`（免密），这种形态直接整串替换最准，
+ * 不用管它前面是 `;`、`&&`、`then` 还是换行 —— 采集脚本里三种都出现过。
+ * `-p ""` 用双引号是刻意的：这段可能已经被 `/bin/sh -c` 的单引号包着，再嵌单引号就断了。
+ * 换不到就返回原串，调用方据此放弃重试。
+ */
+export function withPassword(command: string): string {
+  if (/\bsudo\s+-n\s+/.test(command)) {
+    return command.replace(/\bsudo\s+-n\s+/g, 'sudo -S -p "" ')
+  }
+  // 兜底：手工写的裸 sudo，只认命令起始位置，避免误伤字符串里的字样
+  const out = command.replace(/(^|[;&|(\n]\s*)sudo\s+/g, (_m, head: string) => `${head}sudo -S -p "" `)
+  return out === command ? command : out
 }
 
 /** 把 ssh2 抛出的英文错误翻译成能看懂的中文 */

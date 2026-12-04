@@ -308,7 +308,13 @@ export interface ServiceSnapshot {
 }
 
 /** 服务的三个动作。只给这三个 —— 开机自启开关属于「改配置」，不在这里做 */
-export type ServiceAction = 'start' | 'stop' | 'restart'
+/**
+ * 服务操作。
+ *
+ * enable / disable 只是改开机自启（写 wants 链接），不碰当前运行状态 ——
+ * 两者是 systemd 里独立的两件事，界面上也是分开的开关。
+ */
+export type ServiceAction = 'start' | 'stop' | 'restart' | 'enable' | 'disable'
 
 /** 拉服务日志的参数 */
 export interface ServiceLogQuery {
@@ -448,6 +454,77 @@ export interface CronJob {
 }
 
 /**
+ * 系统防火墙快照。
+ *
+ * 一台机器上往往不止一套实现（firewalld 本身就是 nftables/iptables 的前端，
+ * docker 又会往 iptables 里塞 NAT 规则）。这里报的是「实际在拦流量」的那一层，
+ * 另外把其它已安装的前端放进 others，避免把「firewalld 停了」误读成「没有防火墙」。
+ */
+/**
+ * 一条结构化的入站规则。
+ *
+ * firewalld / ufw 都能拆到这一层，nftables / iptables 拆不动（规则里混着 docker 写的
+ * NAT 与转发链），所以只有前两者会产出 entries。界面上表格化的就是它。
+ */
+export interface FirewallRule {
+  /** 动作。limit 是 ufw 的限速放通，语义上仍算允许 */
+  action: 'allow' | 'deny' | 'reject' | 'limit'
+  /** 放通对象：22/tcp、3000-3010/tcp，或服务名 ssh（解析成 "ssh (22/tcp)"） */
+  target: string
+  /** 来源；"任意"归一成空串，界面自己填「所有人」 */
+  from: string
+  /** 这条规则的来源形态，界面用来说明「它是怎么被加进来的」 */
+  kind: 'service' | 'port' | 'rich' | 'source'
+}
+
+export interface FirewallInfo {
+  /** 实际生效的实现；none 表示四种都没装 */
+  backend: 'firewalld' | 'ufw' | 'nftables' | 'iptables' | 'none'
+  /** 是否正在拦截流量 */
+  active: boolean
+  /** 状态原文：running / not running / Status: inactive / 未安装 */
+  state: string
+  /** firewalld 的默认区域，其它实现为空 */
+  zone: string
+  /**
+   * 入站默认策略 —— 整个栏目最重要的一位。
+   * firewalld 的 zone target 是 default/ACCEPT、或 ufw 的 default incoming 是 allow 时，
+   * 未匹配的入站流量一律放行，此时「只放通 22」并不等于「只开 22」。
+   * 未知（nft/ipt、读不到）按 deny 处理：宁可少报警，也不误报「有洞」。
+   */
+  inboundDefault: 'deny' | 'allow'
+  /** 放通的服务名（ssh / http / https…） */
+  services: string[]
+  /** 放通的端口（22/tcp、3000-3010/tcp…） */
+  ports: string[]
+  /** 结构化入站规则；nftables / iptables 为空数组 */
+  entries: FirewallRule[]
+  /** 明细规则（富规则、允许来源、ufw 的逐条策略），最多 40 条 */
+  rules: string[]
+  /** 规则条数；nftables / iptables 拿不到明细时只有这个数 */
+  ruleCount: number
+  /** 非 root 读不到规则（iptables / nft 要 root；ufw status 部分发行版也要） */
+  denied: boolean
+  /** 另外装了但没在用的前端，例如 ["ufw"] */
+  others: string[]
+  /**
+   * 对外监听的 TCP 端口（已剔除只听 127.0.0.1 / ::1 的）。
+   * 和 rules 对照就能回答运维最常问的那句「我服务起来了，为什么外网连不上」。
+   */
+  listening: number[]
+  /**
+   * 在监听、但当前规则没有放通的端口。
+   * 防火墙停着时**也照算** —— 那是「一按启用就断」的预警，比事后救火有用得多。
+   * 读不到规则（denied / nft / ipt）时为空。
+   */
+  unopened: number[]
+  /** 本机跑着 dockerd：`-p` 发布的端口由 docker 直接写 iptables，绕过这里的规则 */
+  docker: boolean
+  /** sshd 的监听端口，用来提醒「别把当前这条连接一起关掉」 */
+  sshPort: number
+}
+
+/**
  * 服务器静态信息快照。
  * 和 MetricSnapshot 分开：那个是每 3 秒刷一次的资源曲线，这个是"进来时看一眼"的机器档案。
  */
@@ -480,6 +557,7 @@ export interface SystemInfo {
   dns: string[]
   sessions: LoginSession[]
   cronJobs: CronJob[]
+  firewall: FirewallInfo
 }
 
 export interface FileEntry {
@@ -846,7 +924,7 @@ export interface DockerDataRootStep {
 /** 一键安装 Docker 前的只读预检结果 */
 export interface DockerInstallProbe {
   /** 目标架构，决定用哪套内置包 */
-  arch: 'x64' | 'arm64' | 'armhf' | 'unknown'
+  arch: 'x64' | 'arm64' | 'armhf' | 'armel' | 'ppc64le' | 's390x' | 'riscv64' | 'unknown'
   archLabel: string
   kernel: string
   os: string
@@ -869,11 +947,19 @@ export interface DockerInstallProbe {
   installedEnabled: boolean
   /** 旧版本比内置版本高：覆盖等于降级，Docker 官方不支持 */
   installedNewer: boolean
-  /** 内置的 Docker 版本，给界面显示"装哪个" */
+  /** 内置的 Docker 版本，给界面显示"装哪个"；各架构可能不同 */
   bundledVersion: string
+  /** 内置的 Compose 版本；该架构没有 Compose 包时为空串 */
+  bundledComposeVersion: string
+  /** 该架构是否带 Compose 插件包（官方部分架构不发） */
+  bundleCompose: boolean
   /** 内置包是否齐全 */
   bundleReady: boolean
   bundleArch: string
+  /** 服务器用什么托管后台服务；none 表示没有 init（容器内 / 精简系统），只能后台直跑 */
+  initSystem: 'systemd' | 'openrc' | 'sysvinit' | 'none'
+  /** initSystem 的展示文案 */
+  initLabel: string
   /** 阻断安装的原因列表；为空表示可以装 */
   blockers: string[]
   /** 非阻断提醒，如缺 iptables */
@@ -907,6 +993,51 @@ export interface DockerComposeProject {
   configFiles: string
 }
 
+/** Compose 项目能做的操作。up 带 -d，down 连容器与网络一起收 */
+export type ComposeAction = 'up' | 'down' | 'restart' | 'stop' | 'start' | 'pull'
+
+/** 导出前探测：项目用到的镜像清单与总体积，用来在弹窗里给体积预期 */
+export interface DockerComposeExportInfo {
+  images: string[]
+  totalBytes: number
+  /** compose ls 报的配置文件在服务器上不存在（项目是从别的机器用 docker context 部署的） */
+  missingFiles: string[]
+  /** 一个配置文件都读不到，导出时会按运行中的容器反推一份 */
+  willGenerate: boolean
+}
+
+export interface DockerComposeExportRequest {
+  name: string
+  configFiles: string
+  status?: string
+  /** 是否把镜像一起 docker save 进归档（体积大，但目标机可以离线起） */
+  includeImages: boolean
+}
+
+/** 导入 Compose 项目的入参：目标目录留空 = 沿用包内记录的原路径，再没有就 /opt/<项目名> */
+export interface DockerComposeImportRequest {
+  localPath: string
+  targetDir?: string
+}
+
+export interface DockerComposeImportResult {
+  ok: boolean
+  /** 最终项目名（决定容器名前缀与 compose -p） */
+  project: string
+  /** 项目文件落在服务器哪个目录 */
+  dir: string
+  /** 该项目下的容器数（含已退出） */
+  containers: number
+  log: string
+}
+
+/** 导入过程的逐步骤回执，按 sessionId 过滤 */
+export interface DockerComposeImportStep {
+  sessionId: string
+  step: string
+  message: string
+}
+
 export interface DockerStats {
   cpu: string
   mem: string
@@ -935,6 +1066,56 @@ export interface AppInfo {
   arch: string
 }
 
+/** 远端路径的权限与属主：对应 Windows「属性 → 安全」那一页 */
+export interface RemotePermInfo {
+  path: string
+  /** 含特殊位（0o7777） */
+  mode: number
+  /** rwxr-xr-x 这种形式 */
+  modeText: string
+  owner: string
+  group: string
+  uid: number
+  gid: number
+  isDir: boolean
+  /** getfacl 去掉注释后的条目；服务器没有 getfacl 时为空 */
+  acl: string
+  /** 除属主/属组/其他之外还有具名 ACL 条目 */
+  hasAcl: boolean
+  /** 服务器 stat 不可用，属主/属组只有数字 */
+  degraded?: boolean
+  /** 当前登录账号对这个路径的写权限预判，界面上据此灰掉改不了的控件 */
+  access: RemoteAccess
+}
+
+export interface RemoteAccess {
+  /** 当前 SSH 登录用户 */
+  user: string
+  uid: number
+  isRoot: boolean
+  /** 能改权限位：root 或文件属主本人 */
+  canChmod: boolean
+  /** 能改属主 / 属组：只有 root */
+  canChown: boolean
+  /** 服务器上读不到 id，判定不了就放行，由后端报错兜底 */
+  unknown?: boolean
+}
+
+export interface RemotePermApply {
+  path: string
+  /** 0–777；不传表示不改权限 */
+  mode?: number
+  owner?: string
+  group?: string
+  /** 目录才生效 */
+  recursive?: boolean
+}
+
+export interface RemoteIdList {
+  users: string[]
+  groups: string[]
+}
+
 export interface ThShellApi {
   config: {
     load: () => Promise<AppConfig>
@@ -956,6 +1137,10 @@ export interface ThShellApi {
     sysinfo: (sessionId: string) => Promise<SystemInfo | null>
     procs: (sessionId: string) => Promise<ProcSnapshot>
     killProc: (sessionId: string, pid: number, force: boolean) => Promise<string>
+    /** 提权入口状态：isRoot 为真时界面不显示按钮；granted 表示本会话已存过密码 */
+    sudoState: (sessionId: string) => Promise<{ isRoot: boolean; granted: boolean }>
+    /** 验证并记住 sudo 密码：成功后会顺手刷新 15 分钟的时间戳 */
+    grantSudo: (sessionId: string, password: string) => Promise<{ ok: boolean; message: string }>
     onData: (cb: (payload: { sessionId: string; data: string }) => void) => () => void
     onState: (cb: (payload: SessionState) => void) => () => void
   }
@@ -996,6 +1181,7 @@ export interface ThShellApi {
       cb: (payload: { sessionId: string; exitCode: number; signal?: number }) => void
     ) => () => void
   }
+
   sftp: {
     list: (sessionId: string, remotePath: string) => Promise<FileEntry[]>
     download: (sessionId: string, remotePath: string, localPath: string) => Promise<string>
@@ -1041,6 +1227,12 @@ export interface ThShellApi {
     ) => Promise<void>
     /** 当前登录用户对该文件有没有写权限（服务器上跑 test -w），决定保存按钮是否可点 */
     canWrite: (sessionId: string, remotePath: string) => Promise<boolean>
+    /** 读权限与属主（含 ACL 摘要），打开「权限」弹窗时调 */
+    permInfo: (sessionId: string, remotePath: string) => Promise<RemotePermInfo>
+    /** 改权限 / 属主；目录可递归。返回改完后的真实状态 */
+    permApply: (sessionId: string, req: RemotePermApply) => Promise<RemotePermInfo>
+    /** 服务器上的用户 / 组名单，给属主下拉做候选 */
+    ids: (sessionId: string) => Promise<RemoteIdList>
     onProgress: (cb: (p: TransferProgress) => void) => () => void
   }
   /** 传输记录（已结束的上传/下载，落盘保存） */
@@ -1158,6 +1350,31 @@ export interface ThShellApi {
     removeNetwork: (sessionId: string, id: string) => Promise<string>
     removeVolume: (sessionId: string, name: string) => Promise<string>
     compose: (sessionId: string) => Promise<DockerComposeProject[]>
+    /** 导出前探测：这个 compose 项目用到的镜像与总体积 */
+    composeInfo: (
+      sessionId: string,
+      name: string,
+      configFiles: string
+    ) => Promise<DockerComposeExportInfo>
+    /** 导出 compose 项目：定义文件打包下载，可选连同镜像；返回本地路径，取消时为空串 */
+    composeExport: (
+      sessionId: string,
+      req: DockerComposeExportRequest,
+      localPath: string
+    ) => Promise<string>
+    /** 导入 compose 项目：上传归档 → 解包 → 还原文件 → 导入镜像 → 起项目 → 校验 */
+    composeImport: (
+      sessionId: string,
+      req: DockerComposeImportRequest
+    ) => Promise<DockerComposeImportResult>
+    onComposeImportStep: (cb: (payload: DockerComposeImportStep) => void) => () => void
+    /** 启动 / 停止 / 重启 / 拉取：直接对这个项目跑 docker compose */
+    composeAction: (
+      sessionId: string,
+      req: { name: string; configFiles: string[]; action: ComposeAction }
+    ) => Promise<string>
+    /** 项目下的容器（服务）列表，含已停止的；用来展开看单个服务状态与日志 */
+    composeServices: (sessionId: string, project: string) => Promise<DockerContainer[]>
     prune: (
       sessionId: string,
       target: 'container' | 'image' | 'volume' | 'builder' | 'all'

@@ -6,6 +6,7 @@ import {
   Cpu,
   FolderAdd,
   Link,
+  Lock,
   Monitor,
   Odometer,
   Refresh,
@@ -19,6 +20,7 @@ import type { Tab } from '../stores/app'
 import { cleanError } from '../stores/app'
 import { usePaneBusy } from '../utils/pane-busy'
 import type {
+  FirewallInfo,
   NetBackend,
   NetInterface,
   SystemInfo,
@@ -154,6 +156,183 @@ const extraNets = computed(() =>
   realNets.value.length ? (info.value?.nets ?? []).filter((n) => VIRTUAL_IFACE.test(n.name)) : []
 )
 const showExtraNets = ref(false)
+
+/* ---------------- 系统防火墙 ---------------- */
+
+/** 规则明细默认折叠：先看「开没开、开了哪些口」，要逐条再点开 */
+const showFwRules = ref(false)
+/** 命令速查默认展开 —— 进这一栏的人十有八九是想改点什么 */
+const showFwCmds = ref(true)
+/** 刚复制过的那条命令，用来在按钮上闪一下「已复制」 */
+const copiedCmd = ref('')
+
+/** 老版本后端 / 采集中断时不至于让模板拿到 undefined */
+const FW_EMPTY: FirewallInfo = {
+  backend: 'none',
+  active: false,
+  state: '',
+  zone: '',
+  inboundDefault: 'deny',
+  services: [],
+  ports: [],
+  entries: [],
+  rules: [],
+  ruleCount: 0,
+  denied: false,
+  others: [],
+  listening: [],
+  unopened: [],
+  docker: false,
+  sshPort: 22
+}
+
+const fw = computed<FirewallInfo>(() => info.value?.firewall ?? FW_EMPTY)
+
+const fwName = computed(() => {
+  const map: Record<FirewallInfo['backend'], string> = {
+    firewalld: 'firewalld',
+    ufw: 'ufw',
+    nftables: 'nftables',
+    iptables: 'iptables',
+    none: '—'
+  }
+  return map[fw.value.backend]
+})
+
+const fwStatus = computed(() => {
+  if (fw.value.backend === 'none') return '未检测到'
+  if (fw.value.denied) return '需要 root'
+  return fw.value.active ? '运行中' : '未启用'
+})
+
+const fwChipClass = computed(() => (fw.value.active ? 'up' : 'down'))
+
+/** firewalld / ufw 才有「配置目录」可言，nft / ipt 的规则是直接驻留在内核里的 */
+const fwConfDir = computed(() => {
+  if (fw.value.backend === 'firewalld') return '/etc/firewalld'
+  if (fw.value.backend === 'ufw') return '/etc/ufw'
+  return ''
+})
+
+/** 状态行的原文来自远端（running / not running / Status: inactive…），能翻的翻成中文 */
+const fwStateText = computed(() => {
+  const s = fw.value.state.trim()
+  if (!s) return '—'
+  if (/^running$/i.test(s)) return '运行中'
+  if (/^not running$/i.test(s)) return '未运行'
+  if (/^status:\s*active$/i.test(s)) return '已启用'
+  if (/^status:\s*inactive$/i.test(s)) return '未启用'
+  if (/^active$/i.test(s)) return '已启用'
+  if (/^inactive$/i.test(s)) return '未启用'
+  // "37 条规则" / "需要 root 权限" 这类已经是拼好的中文，原样用
+  return s
+})
+
+/**
+ * 一句话结论。
+ *
+ * 运维打开这一栏想知道的不是「装没装」，而是「它现在到底拦不拦」。所以按
+ * 「没装 → 读不到 → 没启用 → 裸后端 → 默认放通 → 默认拒绝」的顺序给一句人话，
+ * 后面所有细节都只是这句的注脚。
+ */
+const fwSummary = computed<{ tone: 'ok' | 'warn' | 'muted'; text: string }>(() => {
+  const f = fw.value
+  if (f.backend === 'none') return { tone: 'muted', text: '没有安装防火墙，入站流量全部放通' }
+  if (f.denied) return { tone: 'warn', text: '当前账号读不到规则，无法确认放通了哪些端口' }
+  if (!f.active) {
+    return {
+      tone: 'muted',
+      text: f.entries.length
+        ? `已安装未启用 —— 入站流量不经过它，配置里预留了 ${f.entries.length} 条放通`
+        : '已安装未启用 —— 入站流量不经过它，也没有任何放通规则'
+    }
+  }
+  if (f.backend === 'nftables' || f.backend === 'iptables') {
+    return { tone: 'warn', text: `生效中，共 ${f.ruleCount} 条规则；这一层不做结构化展示` }
+  }
+  if (f.inboundDefault === 'allow') {
+    return {
+      tone: 'warn',
+      text: `入站默认放通 —— 未匹配的流量一律进入，下面 ${f.entries.length} 条只覆盖了个别端口`
+    }
+  }
+  return { tone: 'ok', text: `入站默认拒绝，已放通 ${f.entries.length} 项` }
+})
+
+const FW_ACTION: Record<FirewallInfo['entries'][number]['action'], string> = {
+  allow: '允许',
+  deny: '拒绝',
+  reject: '拒绝',
+  limit: '限速放通'
+}
+
+const FW_KIND: Record<FirewallInfo['entries'][number]['kind'], string> = {
+  service: '服务',
+  port: '端口',
+  rich: '富规则',
+  source: '限来源'
+}
+
+/** ufw 可以上千条，表格只铺前 30 条，其余留给原始规则 */
+const fwEntries = computed(() => fw.value.entries.slice(0, 30))
+
+/**
+ * 命令速查。
+ *
+ * 特意不做「规则编辑器」：防火墙是唯一能把人锁在门外的模块，藏进 GUI 里的风险
+ * 远大于便利 —— 而这是个 SSH 客户端，把命令生成好让用户在终端里亲眼看着执行，
+ * 既保留了确认环节，也没牺牲效率。SSH 端口写进备注，是因为十条事故里九条是这个。
+ */
+interface FwCmd {
+  note: string
+  cmd: string
+}
+
+const fwCmds = computed<FwCmd[]>(() => {
+  const f = fw.value
+  const sp = f.sshPort || 22
+  const sshNote = `改完先在列表里确认 ${sp}/tcp 还在，再执行 reload`
+  if (f.backend === 'firewalld') {
+    return [
+      { note: `放通端口（示例 8080）——${sshNote}`, cmd: 'firewall-cmd --permanent --add-port=8080/tcp && firewall-cmd --reload' },
+      { note: '只对某个来源放通（3306 仅 10.0.0.8 可访问）', cmd: `firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.8" port port="3306" protocol="tcp" accept' && firewall-cmd --reload` },
+      { note: `放开 SSH（当前端口 ${sp}），别只开 22 就 reload`, cmd: `firewall-cmd --permanent --add-port=${sp}/tcp && firewall-cmd --reload` },
+      { note: '撤销一条端口放通', cmd: 'firewall-cmd --permanent --remove-port=8080/tcp && firewall-cmd --reload' },
+      { note: '动之前先备份整套配置，出事照着改回来', cmd: 'firewall-cmd --list-all > ~/fw-$(date +%F-%H%M).bak' },
+      { note: '启用 / 停用服务（systemd 发行版）', cmd: 'systemctl enable --now firewalld' }
+    ]
+  }
+  if (f.backend === 'ufw') {
+    return [
+      { note: `放通端口（示例 8080）——${sshNote}`, cmd: 'ufw allow 8080/tcp' },
+      { note: '只对某个来源放通（3306 仅 10.0.0.8 可访问）', cmd: 'ufw allow from 10.0.0.8 to any port 3306 proto tcp' },
+      { note: `放开 SSH（当前端口 ${sp}）`, cmd: `ufw allow ${sp}/tcp` },
+      { note: '撤销一条放通（注意要连动作一起写）', cmd: 'ufw delete allow 8080/tcp' },
+      { note: '按编号看规则，删除时用得上', cmd: 'ufw status numbered' },
+      { note: '启用 / 停用（enable 会立即生效）', cmd: 'ufw enable' }
+    ]
+  }
+  if (f.backend === 'nftables' || f.backend === 'iptables') {
+    return [
+      { note: '这一层直接改会和 firewalld/ufw、docker 抢规则，先确认是谁在管', cmd: 'iptables -S | head -n 40' },
+      { note: '排查时最常用的一条：看已建立的连接', cmd: 'ss -tn state established' }
+    ]
+  }
+  return []
+})
+
+async function copyFwCmd(cmd: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(cmd)
+    copiedCmd.value = cmd
+    // 1.6s 后收掉，够看清但不至于一直挂着
+    setTimeout(() => {
+      if (copiedCmd.value === cmd) copiedCmd.value = ''
+    }, 1600)
+  } catch {
+    ElMessage.warning('复制失败，请手动选中命令')
+  }
+}
 
 /* ================= 未挂载磁盘 ================= */
 
@@ -402,7 +581,7 @@ async function doApplyNet(): Promise<void> {
       <div v-if="unsupported" class="state">
         <el-icon class="state-icon"><Monitor /></el-icon>
         <h3>该主机没有返回系统信息</h3>
-        <p>系统信息取自 <code>/proc</code> 与 <code>iproute2</code>，Windows 主机或极简容器通常取不到。</p>
+        <p>Windows 主机或不带常规系统工具的极简容器通常读不到这些信息。</p>
         <el-button text :icon="Refresh" @click="load">再试一次</el-button>
       </div>
 
@@ -602,6 +781,174 @@ async function doApplyNet(): Promise<void> {
               <el-icon><Odometer /></el-icon>
               本页是一次性快照，按需点右上角「重新采集」；实时曲线请看「监控」页
             </p>
+          </section>
+
+          <!--
+            系统防火墙：四种实现只报「实际在拦流量」的那一层。
+            版面按运维的提问顺序排：拦不拦（一句话）→ 有什么风险 → 放通了什么
+            → 怎么改（命令可复制）→ 原始规则。
+          -->
+          <section class="block wide">
+            <h4>
+              <el-icon><Lock /></el-icon>系统防火墙
+              <span class="chip" :class="fwChipClass">{{ fwStatus }}</span>
+              <span class="badge">{{ fwName }}</span>
+            </h4>
+
+            <div class="fw-sum" :class="fwSummary.tone">{{ fwSummary.text }}</div>
+
+            <template v-if="fw.backend !== 'none'">
+              <div class="kv">
+                <span class="k">状态</span>
+                <span class="v">{{ fwStateText }}</span>
+              </div>
+              <div v-if="fw.zone" class="kv">
+                <span class="k">默认区域</span>
+                <span class="v mono">{{ fw.zone }}</span>
+              </div>
+
+              <!-- 摘要条已经说过「未启用」，这里只补配置在哪、以及云上还有一层 -->
+              <div v-if="!fw.active && !fw.denied" class="fw-note">
+                配置还在
+                <code v-if="fwConfDir">{{ fwConfDir }}</code>
+                里，只是没加载<span v-if="fw.entries.length">，下面列的是启用后会生效的条目</span>；
+                云主机常见做法是靠安全组挡在外面。
+              </div>
+
+              <div v-if="fw.denied" class="fw-note">
+                当前账号权限不足，读不到规则。用 root 登录，或先在页头点「提权」再重新采集。
+              </div>
+
+              <!-- 风险一：服务在跑、口没开 —— 「外网连不上」最常见的原因；
+                   未启用时则是「一按启用就断」的预警，措辞分开 -->
+              <div v-if="fw.unopened.length" class="fw-risk" :class="{ soft: !fw.active }">
+                <el-icon><WarningFilled /></el-icon>
+                <div>
+                  <b v-if="fw.active">{{ fw.unopened.length }} 个端口在监听但未放通</b>
+                  <b v-else>{{ fw.unopened.length }} 个在听的端口没写进配置</b>
+                  <span class="mono fw-risk-list">{{ fw.unopened.slice(0, 8).join('、') }}{{
+                    fw.unopened.length > 8 ? ' …' : ''
+                  }}</span>
+                  <p v-if="fw.active">
+                    外网访问这些端口会失败。确实要对外的，用下面的命令放通；只听本机的服务不用管。
+                  </p>
+                  <p v-else>
+                    现在不拦流量，所以还能通；<b>一旦启用下面这套配置，这些端口会立刻断掉</b> ——
+                    先补规则再启用。
+                  </p>
+                  <!-- SSH 端口在名单里是最危险的一种：一启用，当前这条连接自己就断了 -->
+                  <p v-if="fw.unopened.includes(fw.sshPort)" class="fw-risk-ssh">
+                    其中包含 SSH 端口 {{ fw.sshPort }}，启用后当前连接会立刻断开，先把它放通。
+                  </p>
+                </div>
+              </div>
+
+              <!-- 风险二：docker 绕过本机规则 -->
+              <div v-if="fw.docker && fw.active" class="fw-risk soft">
+                <el-icon><WarningFilled /></el-icon>
+                <div>
+                  <b>本机跑着 docker</b>
+                  <p>
+                    用 <code>-p</code> 发布的端口不在这份规则里，防火墙拦不住它 ——
+                    这里有洞也看不出来，到容器页核一遍端口映射。
+                  </p>
+                </div>
+              </div>
+
+              <!-- 入站放通：表格化，服务名后面带端口，别让人去背 ssh=22 -->
+              <div v-if="fwEntries.length" class="fw-table">
+                <div class="fw-tr fw-th">
+                  <span>动作</span>
+                  <span>对象</span>
+                  <span>来源</span>
+                  <span>依据</span>
+                </div>
+                <div v-for="(e, i) in fwEntries" :key="i" class="fw-tr">
+                  <span
+                    class="fw-act"
+                    :class="e.action === 'allow' ? 'ok' : e.action === 'limit' ? 'lim' : 'no'"
+                  >{{ FW_ACTION[e.action] }}</span>
+                  <span class="mono">{{ e.target }}</span>
+                  <span class="mono fw-from">{{ e.from || '所有人' }}</span>
+                  <span class="fw-kind">{{ FW_KIND[e.kind] }}</span>
+                </div>
+                <div v-if="fw.entries.length > fwEntries.length" class="fw-more">
+                  还有 {{ fw.entries.length - fwEntries.length }} 条，见下面的原始规则
+                </div>
+              </div>
+
+              <!-- 监听端口：未放通的直接标出来，和上面的风险条对得上 -->
+              <div v-if="fw.listening.length" class="kv">
+                <span class="k">监听端口</span>
+                <span class="v fw-chips">
+                  <span
+                    v-for="p in fw.listening"
+                    :key="p"
+                    class="chip fw-chip"
+                    :class="{ miss: fw.unopened.includes(p) }"
+                  >{{ p }}</span>
+                </span>
+              </div>
+              <div v-else-if="fw.active && !fw.denied" class="kv">
+                <span class="k">监听端口</span>
+                <span class="v fw-dim">没有对外监听的 TCP 端口</span>
+              </div>
+
+              <!-- 命令速查：不做编辑器，给可复制的命令在终端里跑 -->
+              <div v-if="fwCmds.length" class="fw-cmds">
+                <button class="extra-toggle" @click="showFwCmds = !showFwCmds">
+                  <el-icon class="caret" :class="{ open: showFwCmds }"><CaretRight /></el-icon>
+                  常用配置命令（{{ fwCmds.length }} 条，可复制）
+                </button>
+                <div v-show="showFwCmds" class="fw-cmd-list">
+                  <div v-for="c in fwCmds" :key="c.cmd" class="fw-cmd">
+                    <div class="fw-cmd-note">{{ c.note }}</div>
+                    <div class="fw-cmd-line">
+                      <code class="mono">{{ c.cmd }}</code>
+                      <button
+                        class="fw-copy"
+                        :class="{ done: copiedCmd === c.cmd }"
+                        @click="copyFwCmd(c.cmd)"
+                      >{{ copiedCmd === c.cmd ? '已复制' : '复制' }}</button>
+                    </div>
+                  </div>
+                  <p class="hint">
+                    <el-icon><Odometer /></el-icon>
+                    命令不会自动执行 —— 复制到下面的终端里跑，输出自己确认
+                  </p>
+                </div>
+              </div>
+
+              <!--
+                有明细就折叠展示；只有 nftables / iptables 拿不到明细时才解释一句 ——
+                firewalld / ufw 的条目已经结构化列全了，再说「不在这次展开」是废话。
+              -->
+              <div v-if="fw.rules.length" class="fw-rules">
+                <button class="extra-toggle" @click="showFwRules = !showFwRules">
+                  <el-icon class="caret" :class="{ open: showFwRules }"><CaretRight /></el-icon>
+                  原始规则（{{ fw.ruleCount }} 条{{ fw.rules.length < fw.ruleCount ? '，只显示前 40 条' : '' }}）
+                </button>
+                <div v-show="showFwRules" class="fw-rule-list">
+                  <div v-for="(r, i) in fw.rules" :key="i" class="fw-rule mono">{{ r }}</div>
+                </div>
+              </div>
+
+              <div
+                v-else-if="(fw.backend === 'nftables' || fw.backend === 'iptables') && fw.ruleCount > 0"
+                class="fw-note"
+              >
+                共 {{ fw.ruleCount }} 条规则，明细不在这里展开 —— 数量太大（多数是 docker 自动加的），
+                要逐条看请用 <code>iptables -S</code>。
+              </div>
+
+              <div v-if="fw.others.length" class="fw-note">
+                另外装了 {{ fw.others.join(' / ') }}，当前没有启用。
+              </div>
+            </template>
+
+            <div v-else class="empty">
+              没有检测到防火墙（firewalld / ufw / nftables / iptables 都没装）
+            </div>
           </section>
         </div>
       </template>
@@ -1127,6 +1474,291 @@ async function doApplyNet(): Promise<void> {
   line-height: 1.5;
   /* 命令里可能有超长路径/token，放不下按字符断行（同磁盘挂载点的坑） */
   overflow-wrap: anywhere;
+}
+
+/* ---------- 系统防火墙 ---------- */
+
+/* 服务名/端口用 chip 平铺：比逗号串好扫，尤其是开了十几个端口的时候 */
+.fw-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.fw-chip {
+  color: var(--text-1);
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-soft);
+  font-size: 10.5px;
+  line-height: 16px;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+
+/* 一句话结论：这一栏最先被读的一行，颜色即结论 */
+.fw-sum {
+  margin: 2px 0 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-panel-2);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.fw-sum.ok {
+  color: var(--text-1);
+  border-color: color-mix(in srgb, var(--success) 32%, transparent);
+  background: color-mix(in srgb, var(--success) 9%, transparent);
+}
+
+.fw-sum.warn {
+  color: var(--text-1);
+  border-color: color-mix(in srgb, var(--warning) 38%, transparent);
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+}
+
+/* 风险条：和 .fw-note 的区别是「要动手」，所以给底色和图标 */
+.fw-risk {
+  display: flex;
+  gap: 7px;
+  margin-top: 7px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--danger) 34%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-1);
+}
+
+.fw-risk .el-icon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--danger);
+  font-size: var(--icon-sm);
+}
+
+.fw-risk b {
+  font-weight: 600;
+}
+
+.fw-risk p {
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+/* docker 那条是「可能」，不是「已经」——降成中性底色，别和未放通抢注意力 */
+.fw-risk.soft {
+  border-color: var(--border-soft);
+  background: var(--bg-panel-2);
+}
+
+.fw-risk.soft .el-icon {
+  color: var(--warning);
+}
+
+.fw-risk-list {
+  margin-left: 6px;
+  color: var(--danger);
+}
+
+/* 「里面有 SSH 端口」单列一行加重：这是能把自己关在门外的那一条 */
+.fw-risk-ssh {
+  color: var(--danger) !important;
+  font-weight: 600;
+}
+
+/* 入站放通表：四列固定，端口/来源一律等宽，扫一眼就能对齐。
+   不铺满整栏 —— 四列摊在 1000px 上会散成互不相干的信息，600 以内才像一张表；
+   来源列给固定宽，「所有人」就不会被甩到离依据半屏远的地方 */
+.fw-table {
+  max-width: 600px;
+  margin-top: 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.fw-tr {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr) 150px 46px;
+  gap: 10px;
+  align-items: center;
+  padding: 5px 9px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 11.5px;
+  color: var(--text-1);
+}
+
+.fw-tr:first-child {
+  border-top: none;
+}
+
+/* 斑马纹：端口表最容易串行，浅色主题下尤其需要 */
+.fw-tr:nth-child(odd) {
+  background: color-mix(in srgb, var(--bg-panel-2) 55%, transparent);
+}
+
+.fw-th {
+  font-size: 10.5px;
+  letter-spacing: 0.3px;
+  color: var(--text-3);
+  background: var(--bg-panel-2) !important;
+}
+
+.fw-act {
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.fw-act.ok {
+  color: var(--success);
+}
+
+.fw-act.lim {
+  color: var(--warning);
+}
+
+.fw-act.no {
+  color: var(--danger);
+}
+
+.fw-from {
+  color: var(--text-2);
+  /* IPv6 的 /128 地址能到 40 字符，不折断会顶穿表格 */
+  overflow-wrap: anywhere;
+}
+
+.fw-kind {
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.fw-more {
+  padding: 5px 9px;
+  border-top: 1px dashed var(--border-soft);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+/* 监听端口里没放通的那几个：和上面的风险条同色，一眼对上 */
+.fw-chip.miss {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+
+.fw-cmds {
+  margin-top: 8px;
+}
+
+.fw-dim {
+  color: var(--text-3);
+}
+
+.fw-cmd-list {
+  margin-top: 4px;
+}
+
+.fw-cmd {
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--border-soft);
+}
+
+.fw-cmd:last-of-type {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.fw-cmd-note {
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+
+.fw-cmd-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  /* 命令最长那条约 700px，再宽复制按钮就飘到看不见的地方了 */
+  max-width: 900px;
+}
+
+.fw-cmd-line code {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-panel-2);
+  color: var(--text-1);
+  font-size: 11px;
+  line-height: 1.5;
+  /* 富规则那条能到两百多字符，必须任意断行，否则整栏被撑出横向滚动 */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.fw-copy {
+  flex: none;
+  padding: 4px 9px;
+  border-radius: 5px;
+  border: 1px solid var(--border-soft);
+  background: var(--bg-panel-2);
+  color: var(--text-2);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.fw-copy:hover {
+  color: var(--text-1);
+  border-color: var(--accent-line);
+}
+
+.fw-copy.done {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 40%, transparent);
+}
+
+.fw-note {
+  margin-top: 5px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-3);
+}
+
+.fw-note code {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--bg-panel-2);
+  color: var(--text-2);
+}
+
+.fw-rules {
+  margin-top: 6px;
+}
+
+.fw-rule-list {
+  max-height: 220px;
+  margin-top: 4px;
+  padding: 6px 8px;
+  overflow: auto;
+  border-radius: 5px;
+  background: var(--bg-panel-2);
+  border: 1px solid var(--border-soft);
+}
+
+.fw-rule {
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--text-2);
+  /* 富规则一行能到两三百字符，按空白换行比左右滚动舒服 */
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .empty {

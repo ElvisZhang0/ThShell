@@ -13,7 +13,8 @@ import { privileged } from './syscfg'
  *
  * 和宝塔那类面板的区别：服务器不用装 agent、不用出外网。内置官方静态二进制
  * （Go 静态编译，不依赖系统动态库），走已有的 SFTP 上传，远端校验 sha256 后
- * 解压到 /usr/local/bin、写 systemd unit、起服务，最后用 docker version 自证。
+ * 解压到 /usr/local/bin、按服务器的 init 写服务定义（systemd / OpenRC / SysV / 后台直跑）、
+ * 起服务，最后用 docker version 自证。
  *
  * 三条铁律（沿用 data-root 那套）：
  * 1. 装之前必预检：内核/架构/权限/空间/是否已装，缺什么直接说清楚，不让用户点一半才失败；
@@ -30,19 +31,127 @@ const UNIT_DIR = '/etc/systemd/system'
 const DAEMON_JSON = '/etc/docker/daemon.json'
 const MIN_KERNEL_MAJOR = 3
 const MIN_KERNEL_MINOR = 10
-/** 内置的 Docker 版本，用来和服务器上已有版本比新旧 */
-const BUNDLED_DOCKER_VERSION = '27.5.1'
 /** 覆盖安装前把 /usr/local/bin 里的旧二进制挪到这里，失败时能还原 */
 const OLD_BIN_DIR = '/usr/local/bin/.thshell-prev'
 /** 内置包解压安装后至少要留这么多空间（镜像/容器运行时用） */
 const MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
 
+/**
+ * 内置包覆盖的架构。每个架构的版本**各写各的**（见 manifest.json 的 archs）：
+ * 老架构（ppc64le / s390x / riscv64）官方只发了 29.x，x86 系留在 27.5.1 是因为
+ * Docker 28+ 对 cgroup v1 的支持收窄，CentOS 7 / 麒麟 V10 那批老服务器还得靠 27.x。
+ */
+export type ArchKey = 'x64' | 'arm64' | 'armhf' | 'armel' | 'ppc64le' | 's390x' | 'riscv64'
+
 /** 归一后的架构 → 界面上给人看的写法 */
 const ARCH_LABEL: Record<string, string> = {
   x64: 'x86_64',
   arm64: 'aarch64',
-  armhf: 'armv7l（32 位 ARM）'
+  armhf: 'armv7l（32 位 ARM）',
+  armel: 'armv6l（软浮点 ARM）',
+  ppc64le: 'ppc64le（POWER8+）',
+  s390x: 's390x（IBM Z）',
+  riscv64: 'riscv64'
 }
+
+/**
+ * 服务器用什么托管后台服务。systemd 只是最常见的一种：
+ * - openrc：Alpine、Gentoo；
+ * - sysvinit：CentOS 6、Debian 老版本、大量定制工控 Linux；
+ * - none：容器里、精简到没有 init 的系统，只能 nohup 直接拉起 dockerd。
+ */
+export type InitSystem = 'systemd' | 'openrc' | 'sysvinit' | 'none'
+
+const INIT_LABEL: Record<InitSystem, string> = {
+  systemd: 'systemd',
+  openrc: 'OpenRC',
+  sysvinit: 'SysV init',
+  none: '无 init（后台直跑）'
+}
+
+/** init 探测：同一段 shell 里定义函数，后面几段共用，避免多次往返 */
+const INIT_PROBE_SH = [
+  `__init_sys() { if [ -d /run/systemd/system ]; then echo systemd; ` +
+    `elif command -v rc-service >/dev/null 2>&1 || [ -d /run/openrc ]; then echo openrc; ` +
+    `elif [ -d /etc/init.d ]; then echo sysvinit; else echo none; fi; }`,
+  `__docker_running() { if command -v pidof >/dev/null 2>&1 && pidof dockerd >/dev/null 2>&1; then echo active; return; fi; ` +
+    `if command -v pgrep >/dev/null 2>&1 && pgrep -x dockerd >/dev/null 2>&1; then echo active; return; fi; ` +
+    `if [ -f /var/run/docker.pid ] && kill -0 "$(cat /var/run/docker.pid)" 2>/dev/null; then echo active; else echo -; fi; }`,
+  `I=$(__init_sys)`
+].join('\n')
+
+/** OpenRC 服务脚本：command_background 由 openrc-run 负责守护与 pidfile */
+const OPENRC_SCRIPT = `#!/sbin/openrc-run
+name="docker"
+description="Docker Application Container Engine"
+
+command="${BIN_DIR}/dockerd"
+pidfile="/run/\${RC_SVCNAME}.pid"
+command_background="yes"
+output_log="/var/log/dockerd.log"
+error_log="/var/log/dockerd.log"
+
+depend() {
+  need net
+  after firewall
+}
+`
+
+/**
+ * SysV init 脚本（LSB 头，chkconfig / update-rc.d 都认）。
+ * 用 dockerd 自己写的 /var/run/docker.pid 判断存活，不依赖 start-stop-daemon ——
+ * CentOS 6 与 Debian 的组件集不一样，只用 POSIX 工具最稳。
+ */
+const SYSV_SCRIPT = `#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          docker
+# Required-Start:    $network $remote_fs
+# Required-Stop:     $network $remote_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Docker Application Container Engine
+### END INIT INFO
+
+DAEMON=${BIN_DIR}/dockerd
+PIDFILE=/var/run/docker.pid
+LOG=/var/log/dockerd.log
+
+running() {
+  [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+}
+
+case "$1" in
+  start)
+    if running; then echo "docker already running"; exit 0; fi
+    mkdir -p /var/log
+    nohup "$DAEMON" >>"$LOG" 2>&1 </dev/null &
+    sleep 1
+    if running; then echo "docker started"; else echo "docker failed to start, see $LOG"; exit 1; fi
+    ;;
+  stop)
+    if running; then
+      PID=$(cat "$PIDFILE")
+      kill "$PID" 2>/dev/null
+      i=0
+      while [ $i -lt 10 ]; do kill -0 "$PID" 2>/dev/null || break; sleep 1; i=$((i+1)); done
+      kill -0 "$PID" 2>/dev/null && kill -9 "$PID" 2>/dev/null
+    fi
+    echo "docker stopped"
+    ;;
+  restart)
+    "$0" stop
+    "$0" start
+    ;;
+  status)
+    if running; then echo "docker is running"; exit 0; else echo "docker is stopped"; exit 3; fi
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart|status}"
+    exit 2
+    ;;
+esac
+exit 0
+`
 
 /** Docker 官方静态 tgz 解出来的可执行文件，全部装到 /usr/local/bin */
 const DOCKER_BINS = [
@@ -90,7 +199,7 @@ export function bundledBinDir(): string {
 }
 
 /** 按架构取内置包目录；外界只传固定枚举，杜绝路径穿越 */
-export function bundleArchDir(arch: 'x64' | 'arm64' | 'armhf'): string {
+export function bundleArchDir(arch: ArchKey): string {
   return path.join(bundledBinDir(), arch)
 }
 
@@ -114,16 +223,21 @@ function kernelTooOld(k: { major: number; minor: number }): boolean {
 
 /**
  * 架构归一：uname -m → 内置目录名。
- * 只收这三种是查过 Docker 官方 static 目录的：x86_64 / aarch64 / armhf(32 位 ARM)。
- * ppc64le、s390x 的目录虽然还在，但里面已经没有可用版本；龙芯 loong64 从来没有过，
- * 这几种只能走发行版仓库，不能靠内置包。
+ * 依据是 Docker 官方 static 目录的实际内容（2026-12 核实）：
+ * x86_64 / aarch64 / armhf / armel / ppc64le / s390x / riscv64 有包，
+ * mips64le / loong64 / i386 从来没有，只能走发行版仓库。
  */
-export function normalizeArch(machine: string): 'x64' | 'arm64' | 'armhf' | 'unknown' {
+export function normalizeArch(machine: string): ArchKey | 'unknown' {
   const m = machine.trim().toLowerCase()
   if (m === 'x86_64' || m === 'amd64') return 'x64'
   if (m === 'aarch64' || m === 'arm64') return 'arm64'
-  // 32 位 ARM 在不同系统上叫法不一样：armv7l / armv6l / armv8l（64 位芯片跑 32 位系统）
-  if (m === 'armv7l' || m === 'armv7' || m === 'armv6l' || m === 'armhf' || m === 'armv8l') return 'armhf'
+  // 32 位 ARM 分两种：armv7l 系（硬浮点）用 armhf 包；armv6l 是树莓派 1/Zero 那批
+  // 软浮点芯片，跑不了 armv7 指令，必须用 armel 包。
+  if (m === 'armv6l' || m === 'armv6' || m === 'armel') return 'armel'
+  if (m === 'armv7l' || m === 'armv7' || m === 'armv8l' || m === 'armhf') return 'armhf'
+  if (m === 'ppc64le') return 'ppc64le'
+  if (m === 's390x') return 's390x'
+  if (m === 'riscv64') return 'riscv64'
   return 'unknown'
 }
 
@@ -145,61 +259,128 @@ export async function overlay2Usable(exec: ExecFn): Promise<{ ok: boolean; reaso
   )
   const fstype = typeRaw.stdout.trim().split('\n').pop() || 'unknown'
   if (fstype === 'xfs') {
-    // xfs 必须 ftype=1，否则 dockerd 会拒绝用 overlay2 启动
-    const ftype = await exec('xfs_info /var/lib 2>/dev/null | grep -c "ftype=1"')
-    if (!/[1-9]/.test(ftype.stdout)) return { ok: false, reason: 'xfs 卷 ftype=0（overlay2 要求 ftype=1）' }
+    /**
+     * xfs 必须 ftype=1，否则 dockerd 会拒绝用 overlay2 启动。
+     * 但 `xfs_info` 来自 xfsprogs，精简系统上常常没装 —— 那种情况下我们**判断不了**，
+     * 不能当成 ftype=0 直接降级 vfs（性能差一个量级，而机器其实是好的）。
+     * 所以：只有明确读到 ftype=0 才降级。
+     */
+    const ftype = await exec(
+      'if command -v xfs_info >/dev/null 2>&1; then xfs_info /var/lib 2>/dev/null | grep -o "ftype=[01]" | head -1; else echo unknown; fi'
+    )
+    if (/ftype=0/.test(ftype.stdout)) {
+      return { ok: false, reason: 'xfs 卷 ftype=0（overlay2 要求 ftype=1）' }
+    }
   }
   return { ok: true, reason: '' }
 }
 
-/** 内置包清单：每个架构两个文件，带 sha256 与大小，防止下载半截被当成完整包 */
-interface BundleManifest {
+/** 一个架构里的一类包（docker.tgz 或 docker-compose），带 sha256 与大小，防止下载半截被当成完整包 */
+interface BundlePart {
+  /** 版本号，界面上要显示"装哪个" */
   version: string
-  files: Record<string, { size: number; sha256: string }>
+  size: number
+  sha256: string
+  /** 下载地址，只有 fetch 脚本用；运行时读不到也不影响安装 */
+  url?: string
+  mirror?: string
+}
+
+interface BundleArch {
+  label?: string
+  /** core = 默认随安装包一起发；extra = 冷门架构，需要 `pnpm fetch:docker-bin --all` 才下 */
+  tier?: 'core' | 'extra'
+  docker: BundlePart
+  /** 官方不发 compose 的架构写 null：只装引擎，插件安装整段跳过 */
+  compose?: BundlePart | null
+}
+
+/**
+ * 内置包清单。**版本按架构分开写**：官方对 ppc64le / s390x / riscv64 只发了 29.x，
+ * 而 x86 系留在 27.5.1（Docker 28+ 收窄了 cgroup v1 支持，CentOS 7 / 麒麟 V10 那批
+ * 老服务器靠 27.x 才装得上），所以不能用一个全局版本号糊过去。
+ */
+interface BundleManifest {
+  schemaVersion?: number
+  /** 默认随安装包发的架构，dist 打包只强制要求这一批 */
+  default?: string[]
+  archs: Record<string, BundleArch>
 }
 
 function loadManifest(): BundleManifest | null {
   try {
     const raw = fs.readFileSync(path.join(bundledBinDir(), 'manifest.json'), 'utf8')
     const m = JSON.parse(raw) as BundleManifest
-    return m && typeof m.files === 'object' ? m : null
+    return m && m.archs && typeof m.archs === 'object' ? m : null
   } catch {
     return null
   }
 }
 
+/** 某架构的内置包定义；manifest 里没有这个架构就是 undefined */
+export function archBundle(arch: ArchKey): BundleArch | undefined {
+  const entry = loadManifest()?.archs?.[arch]
+  return entry && entry.docker ? entry : undefined
+}
+
+/** 该架构内置的 Docker 版本；没有内置包时返回空串 */
+export function bundledDockerVersion(arch: ArchKey | 'unknown'): string {
+  if (arch === 'unknown') return ''
+  return archBundle(arch)?.docker?.version || ''
+}
+
+/** 单个文件是否就位：存在、大小对、sha256 对 */
+function partReady(rel: string, meta: BundlePart | null | undefined): boolean {
+  if (!meta || !meta.sha256 || typeof meta.size !== 'number') return false
+  const file = path.join(bundledBinDir(), rel)
+  if (!fs.existsSync(file) || fs.statSync(file).size !== meta.size) return false
+  return sha256File(file) === meta.sha256.toLowerCase()
+}
+
+export interface BundleState {
+  ready: boolean
+  arch: string
+  dockerVersion: string
+  composeVersion: string
+  /** 该架构有没有 compose 插件包（官方没发时为 false，安装只装引擎） */
+  hasCompose: boolean
+  /** ready=false 时说明卡在哪，直接进 blocker 文案 */
+  reason: string
+}
+
 /** 内置包是否齐全：文件在、大小对、sha256 对，三个都满足才算 ready */
-function bundleStatus(arch: 'x64' | 'arm64' | 'armhf' | 'unknown'): { ready: boolean; arch: string } {
-  if (arch === 'unknown') return { ready: false, arch: '' }
+function bundleStatus(arch: ArchKey | 'unknown'): BundleState {
+  const empty = { ready: false, arch: '', dockerVersion: '', composeVersion: '', hasCompose: false }
+  if (arch === 'unknown') return { ...empty, reason: '架构无法识别' }
   const dir = bundleArchDir(arch)
-  const manifest = loadManifest()
-  const keys = [`${arch}/docker.tgz`, `${arch}/docker-compose`]
-  let ok = !!manifest
-  if (ok && manifest) {
-    for (const key of keys) {
-      const meta = manifest.files[key]
-      const file = path.join(bundledBinDir(), key)
-      if (!meta || !fs.existsSync(file) || fs.statSync(file).size !== meta.size) {
-        ok = false
-        break
-      }
-      if (sha256File(file) !== meta.sha256.toLowerCase()) {
-        ok = false
-        break
-      }
-    }
+  const b = archBundle(arch)
+  if (!b) return { ...empty, reason: `manifest 里没有 ${arch} 的包` }
+  const state = {
+    arch: dir,
+    dockerVersion: b.docker.version || '',
+    composeVersion: b.compose?.version || '',
+    hasCompose: !!b.compose
   }
-  return { ready: ok, arch: dir }
+  if (!partReady(`${arch}/docker.tgz`, b.docker)) {
+    return { ...empty, ...state, ready: false, reason: `${arch}/docker.tgz 缺失或校验不通过` }
+  }
+  if (b.compose && !partReady(`${arch}/docker-compose`, b.compose)) {
+    return { ...empty, ...state, ready: false, reason: `${arch}/docker-compose 缺失或校验不通过` }
+  }
+  return { ...empty, ...state, ready: true, reason: '' }
 }
 
 /** 把一次探测所需信息拼成一条命令，用分隔符切段，避免多次 exec 往返 */
 function probeCommand(): string {
   return [
+    // 先定义 init / 存活探测函数并算出 $I，后面几段直接复用
+    INIT_PROBE_SH,
     `echo '@@ARCH@@'; uname -m 2>/dev/null || true`,
     `echo '@@KERNEL@@'; uname -r 2>/dev/null || true`,
     `echo '@@OS@@'; . /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || cat /etc/redhat-release 2>/dev/null || true`,
     `echo '@@DISK@@'; df -PB1 /usr 2>/dev/null | tail -1 || df -PB1 / 2>/dev/null | tail -1 || true`,
     `echo '@@DOCKER@@'; command -v docker >/dev/null 2>&1 && docker --version 2>/dev/null || true`,
+    `echo '@@INIT@@'; echo "$I"`,
     // 旧引擎是怎么装的 + 当前状态，覆盖安装时决定怎么停、怎么回滚
     `echo '@@OLD@@'; ` +
       `P=$(command -v docker 2>/dev/null || true); ` +
@@ -208,10 +389,17 @@ function probeCommand(): string {
       `if command -v rpm >/dev/null 2>&1 && rpm -qf "$R" >/dev/null 2>&1; then K=rpm; ` +
       `elif command -v dpkg >/dev/null 2>&1 && dpkg -S "$R" >/dev/null 2>&1; then K=deb; ` +
       `else K=static; fi; ` +
-      `echo "$K|$(systemctl is-enabled docker 2>/dev/null || echo -)|$(systemctl is-active docker 2>/dev/null || echo -)"; ` +
+      `case "$I" in ` +
+      `systemd) E=$(systemctl is-enabled docker 2>/dev/null || echo -); A=$(systemctl is-active docker 2>/dev/null || echo -);; ` +
+      `openrc) if rc-update show default 2>/dev/null | grep -q '^[[:space:]]*docker'; then E=enabled; else E=-; fi; ` +
+      `A=$(rc-service docker status >/dev/null 2>&1 && echo active || echo -);; ` +
+      `sysvinit) if command -v chkconfig >/dev/null 2>&1; then ` +
+      `chkconfig --list docker 2>/dev/null | grep -q '3:on' && E=enabled || E=-; ` +
+      `elif ls /etc/rc3.d/S*docker >/dev/null 2>&1; then E=enabled; else E=-; fi; A=$(__docker_running);; ` +
+      `*) E=-; A=$(__docker_running);; ` +
+      `esac; echo "$K|$E|$A"; ` +
       `else echo 'none|-|-'; fi`,
-    `echo '@@IPTABLES@@'; command -v iptables >/dev/null 2>&1 && echo YES || echo NO`,
-    `echo '@@SYSTEMD@@'; [ -d /run/systemd/system ] && echo YES || echo NO`
+    `echo '@@IPTABLES@@'; command -v iptables >/dev/null 2>&1 && echo YES || echo NO`
   ].join('\n')
 }
 
@@ -248,10 +436,15 @@ export async function probeInstall(exec: ExecFn): Promise<DockerInstallProbe> {
   const kernel = splitSection(raw, '@@KERNEL@@', '@@OS@@')
   const os = splitSection(raw, '@@OS@@', '@@DISK@@')
   const diskLine = splitSection(raw, '@@DISK@@', '@@DOCKER@@')
-  const dockerOut = splitSection(raw, '@@DOCKER@@', '@@OLD@@')
+  const dockerOut = splitSection(raw, '@@DOCKER@@', '@@INIT@@')
+  const initRaw = splitSection(raw, '@@INIT@@', '@@OLD@@')
   const oldRaw = splitSection(raw, '@@OLD@@', '@@IPTABLES@@')
-  const iptables = splitSection(raw, '@@IPTABLES@@', '@@SYSTEMD@@')
-  const systemd = splitSection(raw, '@@SYSTEMD@@', null)
+  const iptables = splitSection(raw, '@@IPTABLES@@', null)
+  const initSystem: InitSystem = (['systemd', 'openrc', 'sysvinit', 'none'] as const).includes(
+    initRaw as InitSystem
+  )
+    ? (initRaw as InitSystem)
+    : 'none'
 
   const [kindRaw = '', enabledRaw = '', activeRaw = ''] = oldRaw.split('|').map((s) => s.trim())
   const installedKind = (
@@ -275,25 +468,46 @@ export async function probeInstall(exec: ExecFn): Promise<DockerInstallProbe> {
   const warnings: string[] = []
   if (arch === 'unknown') {
     blockers.push(
-      `架构 ${machine || '未知'} 没有 Docker 官方静态包（内置包覆盖 x86_64 / aarch64 / armv7l）；` +
-        'ppc64le、s390x、龙芯请改用发行版仓库（yum / apt）安装 docker-ce'
+      `架构 ${machine || '未知'} 没有 Docker 官方静态包（内置包覆盖 x86_64 / aarch64 / armv7l / armv6l / ` +
+        `ppc64le / s390x / riscv64）；龙芯 loong64、mips64le、i386 请改用发行版仓库（yum / apt）安装 docker-ce`
     )
   }
   if (!kernelOk) blockers.push(`内核 ${kernel || '未知'} 过低，Docker 最低要求 ${MIN_KERNEL_MAJOR}.${MIN_KERNEL_MINOR}`)
   if (!perm.ok) blockers.push(perm.why)
   if (!spaceOk) blockers.push(`剩余空间不足 ${(MIN_FREE_BYTES / 1024 ** 3).toFixed(0)}GB（当前约 ${(avail / 1024 ** 3).toFixed(1)}GB）`)
-  if (!bundle.ready) blockers.push(`内置安装包缺失或不完整（${arch === 'unknown' ? '未知架构' : arch}），请检查应用安装是否完整`)
-  if (systemd !== 'YES') blockers.push('未检测到 systemd，本安装流程需要 systemd 托管 docker 服务')
+  if (arch !== 'unknown' && !bundle.ready) {
+    blockers.push(
+      `内置安装包缺失或不完整（${arch}：${bundle.reason}）。` +
+        `冷门架构默认不随安装包分发，出包机器上执行 \`pnpm fetch:docker-bin --arch ${arch}\` 后重新打包即可支持`
+    )
+  }
   if (iptables !== 'YES') warnings.push('未检测到 iptables，容器端口映射（-p）可能不可用；容器本身仍可运行')
 
+  // 没有 systemd 不再是阻断：openrc / sysvinit / 无 init 各有各的托管方式
+  if (initSystem === 'none') {
+    warnings.push(
+      '未检测到 init 系统（容器内部或精简系统）：将以 nohup 后台启动 dockerd，服务器重启后需要重新执行安装'
+    )
+  } else if (initSystem !== 'systemd') {
+    warnings.push(
+      `用 ${INIT_LABEL[initSystem]} 托管服务（非 systemd）：会写 /etc/init.d/docker 并注册开机自启，containerd 由 dockerd 自己拉起`
+    )
+  }
+
   // 已装旧版不再当作阻断：改成让用户选"覆盖 / 不装"。但降级要单独提醒一次。
-  const installedNewer = installed && versionNewer(installedVersion, BUNDLED_DOCKER_VERSION)
+  // 比的是**该架构**内置的版本 —— ppc64le 那批内置 29.x，跟 x86 的 27.5.1 不是一回事
+  const bundledVersion = bundle.dockerVersion
+  const installedNewer =
+    installed && !!bundledVersion && versionNewer(installedVersion, bundledVersion)
   if (installed) {
     warnings.push(
       installedNewer
-        ? `现有 Docker ${installedVersion} 比内置的 ${BUNDLED_DOCKER_VERSION} 还新，覆盖等于降级，Docker 不支持降级，可能起不来`
+        ? `现有 Docker ${installedVersion} 比内置的 ${bundledVersion} 还新，覆盖等于降级，Docker 不支持降级，可能起不来`
         : `将覆盖现有 Docker ${installedVersion}（保留 /var/lib/docker 里的镜像、容器、卷）`
     )
+  }
+  if (bundle.ready && !bundle.hasCompose) {
+    warnings.push('该架构官方没有 Compose 插件包：只装 Docker 引擎，`docker compose` 命令不可用')
   }
 
   return {
@@ -311,9 +525,13 @@ export async function probeInstall(exec: ExecFn): Promise<DockerInstallProbe> {
     installedActive: activeRaw === 'active',
     installedEnabled: enabledRaw === 'enabled',
     installedNewer,
-    bundledVersion: BUNDLED_DOCKER_VERSION,
+    bundledVersion,
+    bundledComposeVersion: bundle.composeVersion,
+    bundleCompose: bundle.hasCompose,
     bundleReady: bundle.ready,
     bundleArch: bundle.arch,
+    initSystem,
+    initLabel: INIT_LABEL[initSystem],
     blockers,
     warnings
   }
@@ -327,19 +545,27 @@ export type InstallUpload = (
 ) => Promise<void>
 
 /**
+ * 原子写一个系统文件：mktemp → 写入 → chmod → mv。
+ * 直接 `cat > /etc/init.d/docker` 会在写一半时被 init 读到，mv 是原子的。
+ */
+function writeFileCmd(px: string, dest: string, body: string, mode = '0644'): string {
+  return [
+    'TMP=$(mktemp)',
+    `cat > "$TMP" <<'__THSHELL_FILE__'`,
+    body.trim(),
+    '__THSHELL_FILE__',
+    `chmod ${mode} "$TMP"`,
+    `${px}mv -f "$TMP" ${sq(dest)}`
+  ].join('\n')
+}
+
+/**
  * 生成 systemd unit。用 dockerd 的 fd:// 需要 docker.socket 配合，这里直接用
  * 默认 unix socket，少一个单元文件、少一处启动顺序坑；containerd 显式指定地址，
  * 避免老系统 cgroup v1 下自发现失败。
  */
 function dockerUnit(px: string, unitDir: string, name: string, body: string): string {
-  return [
-    `TMP=$(mktemp)`,
-    `cat > "$TMP" <<'__THSHELL_UNIT__'`,
-    body.trim(),
-    '__THSHELL_UNIT__',
-    `chmod 0644 "$TMP"`,
-    `${px}mv -f "$TMP" ${sq(`${unitDir}/${name}`)}`
-  ].join('\n')
+  return writeFileCmd(px, `${unitDir}/${name}`, body)
 }
 
 const CONTAINERD_UNIT = `
@@ -387,6 +613,148 @@ KillMode=process
 [Install]
 WantedBy=multi-user.target
 `
+
+/**
+ * 按 init 系统写服务定义。
+ * 非 systemd 的两种都只托管 dockerd 一个进程 —— dockerd 会自己在
+ * /var/run/docker/containerd 拉起 containerd 子进程，少一个守护进程少一处顺序坑。
+ */
+export function serviceDefine(px: string, init: InitSystem): string {
+  if (init === 'systemd') {
+    return [
+      dockerUnit(px, UNIT_DIR, 'containerd.service', CONTAINERD_UNIT),
+      dockerUnit(px, UNIT_DIR, 'docker.service', DOCKER_UNIT),
+      `${px}systemctl daemon-reload`
+    ].join('\n')
+  }
+  if (init === 'none') {
+    return `${px}mkdir -p /var/log && ${px}touch /var/log/dockerd.log && ${px}chmod 0644 /var/log/dockerd.log`
+  }
+  return writeFileCmd(px, '/etc/init.d/docker', init === 'openrc' ? OPENRC_SCRIPT : SYSV_SCRIPT, '0755')
+}
+
+/** 注册开机自启并启动；systemd 需要先起 containerd */
+export function serviceStart(px: string, init: InitSystem): string[] {
+  switch (init) {
+    case 'systemd':
+      return [
+        `${px}systemctl enable containerd.service docker.service 2>&1 || true`,
+        `${px}systemctl start containerd.service`,
+        `${px}systemctl start docker.service`
+      ]
+    case 'openrc':
+      return [
+        `${px}mkdir -p /var/log && ${px}touch /var/log/dockerd.log`,
+        `${px}rc-update add docker default 2>&1 || true`,
+        `${px}rc-service docker start`
+      ]
+    case 'sysvinit':
+      return [
+        `${px}mkdir -p /var/log && ${px}touch /var/log/dockerd.log`,
+        // RHEL/CentOS 用 chkconfig，Debian/Ubuntu 用 update-rc.d，谁在就用谁
+        `${px}sh -c 'command -v chkconfig >/dev/null 2>&1 && chkconfig --add docker' 2>&1 || true`,
+        `${px}sh -c 'command -v update-rc.d >/dev/null 2>&1 && update-rc.d docker defaults' 2>&1 || true`,
+        `${px}/etc/init.d/docker start`
+      ]
+    case 'none':
+      return [
+        `${px}mkdir -p /var/log && ${px}touch /var/log/dockerd.log`,
+        // </dev/null + nohup：SSH 通道关掉时不能被 SIGHUP 带走；日志落文件，别留管道
+        `${px}sh -c 'nohup ${BIN_DIR}/dockerd >>/var/log/dockerd.log 2>&1 </dev/null &'`,
+        'sleep 2'
+      ]
+  }
+}
+
+/** 停止并取消自启。覆盖安装前、回滚时都用它 */
+export function serviceStop(px: string, init: InitSystem): string[] {
+  switch (init) {
+    case 'systemd':
+      return [
+        `${px}systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true`,
+        `${px}systemctl disable docker.socket docker.service containerd.service 2>/dev/null || true`
+      ]
+    case 'openrc':
+      return [
+        `${px}rc-service docker stop 2>/dev/null || true`,
+        `${px}rc-update del docker default 2>/dev/null || true`
+      ]
+    case 'sysvinit':
+      return [
+        `${px}/etc/init.d/docker stop 2>/dev/null || true`,
+        `${px}sh -c 'command -v chkconfig >/dev/null 2>&1 && chkconfig --del docker' 2>/dev/null || true`,
+        `${px}sh -c 'command -v update-rc.d >/dev/null 2>&1 && update-rc.d -f docker remove' 2>/dev/null || true`
+      ]
+    case 'none':
+      return [
+        `${px}sh -c 'if [ -f /var/run/docker.pid ]; then kill "$(cat /var/run/docker.pid)" 2>/dev/null; fi' 2>/dev/null || true`,
+        'sleep 1'
+      ]
+  }
+}
+
+/** 删掉本次写的服务定义（回滚/卸载） */
+export function serviceRemove(px: string, init: InitSystem): string[] {
+  if (init === 'systemd') {
+    return [
+      `${px}rm -f ${sq(`${UNIT_DIR}/docker.service`)} ${sq(`${UNIT_DIR}/containerd.service`)}`,
+      `${px}systemctl daemon-reload 2>/dev/null || true`
+    ]
+  }
+  if (init === 'none') return []
+  return [`${px}rm -f /etc/init.d/docker`]
+}
+
+/** 只恢复开机自启（覆盖失败时把旧引擎的状态还原） */
+export function serviceEnableOne(px: string, init: InitSystem): string[] {
+  switch (init) {
+    case 'systemd':
+      return [`${px}systemctl enable docker.service 2>/dev/null || true`]
+    case 'openrc':
+      return [`${px}rc-update add docker default 2>/dev/null || true`]
+    case 'sysvinit':
+      return [
+        `${px}sh -c 'command -v chkconfig >/dev/null 2>&1 && chkconfig --add docker' 2>/dev/null || true`,
+        `${px}sh -c 'command -v update-rc.d >/dev/null 2>&1 && update-rc.d docker defaults' 2>/dev/null || true`
+      ]
+    case 'none':
+      return []
+  }
+}
+
+/** 只把旧引擎拉起来 */
+export function serviceStartOne(px: string, init: InitSystem): string[] {
+  switch (init) {
+    case 'systemd':
+      return [`${px}systemctl start docker.service 2>/dev/null || true`]
+    case 'openrc':
+      return [`${px}rc-service docker start 2>/dev/null || true`]
+    case 'sysvinit':
+      return [`${px}/etc/init.d/docker start 2>/dev/null || true`]
+    case 'none':
+      return [
+        `${px}sh -c 'nohup ${BIN_DIR}/dockerd >>/var/log/dockerd.log 2>&1 </dev/null &' 2>/dev/null || true`
+      ]
+  }
+}
+
+/**
+ * 非 systemd 环境下把 daemon.json 的 fd:// 换成 unix socket。
+ * fd:// 靠 systemd 把监听好的 fd 传进来，直接跑 dockerd 时这个值会让它启动失败。
+ * 返回 null 表示不用改（systemd、没有 hosts、或本来就没有 fd://）。
+ */
+export function normalizeDaemonHosts(
+  cfg: Record<string, unknown>,
+  init: InitSystem
+): { hosts: string[] | null; changed: boolean } {
+  if (init === 'systemd' || !Array.isArray(cfg.hosts)) return { hosts: null, changed: false }
+  const hosts = (cfg.hosts as unknown[]).filter((h): h is string => typeof h === 'string')
+  if (!hosts.some((h) => h.startsWith('fd://'))) return { hosts: null, changed: false }
+  const next = hosts
+    .map((h) => (h.startsWith('fd://') ? 'unix:///var/run/docker.sock' : h))
+    .filter((h, i, arr) => arr.indexOf(h) === i)
+  return next.length ? { hosts: next, changed: true } : { hosts: null, changed: false }
+}
 
 export interface InstallOptions {
   /**
@@ -437,10 +805,17 @@ export async function installDocker(
   }
 
   const px = probe.privileged ? '' : 'sudo -n '
-  const arch = probe.arch as 'x64' | 'arm64' | 'armhf'
+  const arch = probe.arch as ArchKey
+  const bundle = archBundle(arch)
+  if (!bundle) return { ok: false, log: `manifest.json 里没有 ${arch} 的内置包定义，安装中止` }
+  // 官方不发 compose 的架构（现在没有，留个口子）只装引擎
+  const hasCompose = !!bundle.compose
   const dir = bundleArchDir(arch)
   const localTgz = path.join(dir, 'docker.tgz')
   const localCompose = path.join(dir, 'docker-compose')
+  if (!fs.existsSync(localTgz) || (hasCompose && !fs.existsSync(localCompose))) {
+    return { ok: false, log: `本地内置包不完整（${arch}），请重新安装应用或运行 pnpm fetch:docker-bin` }
+  }
 
   // 远端临时目录：随机 token 不经过渲染层，文件名全内置常量
   const token = crypto.randomBytes(12).toString('hex')
@@ -459,25 +834,27 @@ export async function installDocker(
     await run('prepare', `准备临时目录 ${remoteDir}…`, `mkdir -p ${sq(remoteDir)} && chmod 700 ${sq(remoteDir)}`)
 
     // 两个包各占一条底部传输进度（uploadLocal 内部会登记/收口）
-    emit('upload', '上传 Docker 静态包…')
+    emit('upload', '上传安装包…')
     await upload(localTgz, remoteTgz, `docker-install-${token}-a`)
-    emit('upload', '上传 Docker Compose 插件…')
-    await upload(localCompose, remoteCompose, `docker-install-${token}-b`)
+    if (hasCompose) {
+      emit('upload', '上传 Docker Compose 插件…')
+      await upload(localCompose, remoteCompose, `docker-install-${token}-b`)
+    }
 
-    // 远端校验：两个 sha256 必须和本地一致
+    // 远端校验：sha256 必须和本地一致
     const expectTgz = sha256File(localTgz)
-    const expectCompose = sha256File(localCompose)
+    const expectCompose = hasCompose ? sha256File(localCompose) : ''
     const sums = await run(
       'verify',
-      '校验两个安装包的 sha256…',
-      `cd ${sq(remoteDir)} && sha256sum docker.tgz docker-compose 2>&1`
+      hasCompose ? '校验两个安装包的 sha256…' : '校验安装包的 sha256…',
+      `cd ${sq(remoteDir)} && sha256sum docker.tgz${hasCompose ? ' docker-compose' : ''} 2>&1`
     )
     const got = new Map<string, string>()
     for (const line of sums.split('\n')) {
       const m = line.trim().match(/^([a-f0-9]{64})\s+(\S+)$/i)
       if (m) got.set(m[2], m[1].toLowerCase())
     }
-    if (got.get('docker.tgz') !== expectTgz || got.get('docker-compose') !== expectCompose) {
+    if (got.get('docker.tgz') !== expectTgz || (hasCompose && got.get('docker-compose') !== expectCompose)) {
       throw new Error('安装包 sha256 校验不一致，传输可能损坏，已中止安装')
     }
 
@@ -490,8 +867,7 @@ export async function installDocker(
     // 顺序很重要 —— 传输都完成了才动人家的服务，上传失败不该让用户的 Docker 停着。
     if (probe.installed) {
       await run('replace', `停止现有 Docker ${probe.installedVersion || ''} 并取消开机自启…`, [
-        `${px}systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true`,
-        `${px}systemctl disable docker.socket docker.service containerd.service 2>/dev/null || true`,
+        ...serviceStop(px, probe.initSystem),
         'true'
       ].join('\n'))
 
@@ -515,13 +891,22 @@ export async function installDocker(
     await run('install', '解压 Docker 二进制到 /usr/local/bin…', [
       `${px}mkdir -p ${sq(BIN_DIR)} ${sq(PLUGIN_DIR)}`,
       `${px}tar -xzf ${sq(remoteTgz)} -C ${sq(remoteDir)}`,
-      ...DOCKER_BINS.map((b) => `${px}install -m 0755 ${sq(`${remoteDir}/docker/${b}`)} ${sq(`${BIN_DIR}/${b}`)}`)
+      // 不用 `install -m 0755`：那是 coreutils 的组件，BusyBox（Alpine / 精简镜像）里没有这个 applet，
+      // 一执行就 command not found，静态安装会在「解压完」这一步整段失败。
+      // rm 先删再 cp：直接覆盖正在运行的二进制会 Text file busy，install 内部也是这么做的。
+      ...DOCKER_BINS.map(
+        (b) => `${px}rm -f ${sq(`${BIN_DIR}/${b}`)} && ${px}cp -f ${sq(`${remoteDir}/docker/${b}`)} ${sq(`${BIN_DIR}/${b}`)} && ${px}chmod 0755 ${sq(`${BIN_DIR}/${b}`)}`
+      )
     ].join('\n'))
     installedBins = true
 
-    await run('install', '安装 Compose 插件…', [
-      `${px}install -m 0755 ${sq(remoteCompose)} ${sq(`${PLUGIN_DIR}/docker-compose`)}`
-    ].join('\n'))
+    if (hasCompose) {
+      await run('install', '安装 Compose 插件…', [
+        `${px}rm -f ${sq(`${PLUGIN_DIR}/docker-compose`)}`,
+        `${px}cp -f ${sq(remoteCompose)} ${sq(`${PLUGIN_DIR}/docker-compose`)}`,
+        `${px}chmod 0755 ${sq(`${PLUGIN_DIR}/docker-compose`)}`
+      ].join('\n'))
+    }
 
     // 存储驱动：实测 overlay2 是否可用，不可用才明确降 vfs
     emit('detect', '检测存储驱动…')
@@ -539,6 +924,16 @@ export async function installDocker(
       }
     }
     if (!drv.ok && !cfg['storage-driver']) cfg['storage-driver'] = 'vfs'
+    // fd:// 是 systemd socket activation 专用的：非 systemd 直跑 dockerd 会直接起不来。
+    // 这类配置只在 systemd 机器上会出现，但覆盖安装时旧配置会被原样带过来，必须掰掉。
+    const norm = normalizeDaemonHosts(cfg, probe.initSystem)
+    if (norm.hosts) {
+      cfg.hosts = norm.hosts
+      emit(
+        'config',
+        'daemon.json 里的 fd:// 依赖 systemd socket activation，已改成 unix:///var/run/docker.sock'
+      )
+    }
     const content = JSON.stringify(cfg, null, 2) + '\n'
     const b64 = Buffer.from(content, 'utf8').toString('base64')
     await run('config', drv.ok ? '写入 daemon.json…' : '写入 daemon.json（overlay2 不可用，使用 vfs）…', [
@@ -549,24 +944,38 @@ export async function installDocker(
       `${px}mv -f "$TMP" ${sq(DAEMON_JSON)}`
     ].join('\n'))
 
-    await run('service', '写入 containerd / docker systemd 单元…', [
-      dockerUnit(px, UNIT_DIR, 'containerd.service', CONTAINERD_UNIT),
-      dockerUnit(px, UNIT_DIR, 'docker.service', DOCKER_UNIT),
-      `${px}systemctl daemon-reload`
-    ].join('\n'))
+    const initLabel = INIT_LABEL[probe.initSystem]
+    await run(
+      'service',
+      probe.initSystem === 'systemd'
+        ? '写入 containerd / docker systemd 单元…'
+        : probe.initSystem === 'none'
+          ? '准备 dockerd 日志（当前系统没有 init）…'
+          : `写入 /etc/init.d/docker（${initLabel}）…`,
+      serviceDefine(px, probe.initSystem)
+    )
 
-    await run('start', '启动 containerd 与 docker 服务…', [
-      `${px}systemctl enable containerd.service docker.service 2>&1 || true`,
-      `${px}systemctl start containerd.service`,
-      `${px}systemctl start docker.service`
-    ].join('\n'))
+    await run(
+      'start',
+      probe.initSystem === 'systemd'
+        ? '启动 containerd 与 docker 服务…'
+        : probe.initSystem === 'none'
+          ? '后台启动 dockerd…'
+          : `用 ${initLabel} 注册开机自启并启动 docker…`,
+      serviceStart(px, probe.initSystem).join('\n')
+    )
     serviceStarted = true
 
     // 自证：client + server 都响应才算成功，compose 插件能被 docker 识别
     const ver = await run('verify', '验证 docker 引擎…', `${px}docker version --format '{{.Client.Version}} / {{.Server.Version}}' 2>&1`)
-    const compose = await run('verify', '验证 compose 插件…', `${px}docker compose version 2>&1`)
-    if (!ver.includes('/') || !/Docker Compose/i.test(compose)) {
-      throw new Error(`验证输出异常：docker=${ver.trim()} compose=${compose.trim()}`)
+    if (!ver.includes('/')) throw new Error(`docker version 输出异常：${ver.trim()}`)
+    let composeText = ''
+    if (hasCompose) {
+      const compose = await run('verify', '验证 compose 插件…', `${px}docker compose version 2>&1`)
+      if (!/Docker Compose/i.test(compose)) {
+        throw new Error(`验证输出异常：docker=${ver.trim()} compose=${compose.trim()}`)
+      }
+      composeText = compose.trim().split('\n')[0]
     }
 
     // 覆盖成功后，旧二进制的备份没必要再留着（几十 MB，小盘机器上很碍事）
@@ -575,7 +984,10 @@ export async function installDocker(
       emit('done', '已清理旧二进制备份（旧引擎无法再回切，如需恢复请重装原版本）')
     }
 
-    emit('done', `安装完成：Docker ${ver.trim()}，${compose.trim().split('\n')[0]}，耗时 ${Math.round((Date.now() - t0) / 1000)}s`)
+    emit(
+      'done',
+      `安装完成：Docker ${ver.trim()}${composeText ? `，${composeText}` : '（该架构无 Compose 包）'}，耗时 ${Math.round((Date.now() - t0) / 1000)}s`
+    )
     return { ok: true, log: logs.join('\n') }
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err)
@@ -585,32 +997,33 @@ export async function installDocker(
     // 取消不回滚已装好的系统文件：用户主动取消不应把半装状态留得更乱，
     // 但上传阶段的取消由 uploadLocal 抛 TransferCanceled，走同一条回滚路径更干净。
     try {
+      // none 分支的 serviceRemove / serviceEnableOne 是空数组，别下发空命令
+      const execIfAny = async (cmds: string[]) => {
+        const joined = cmds.join('\n').trim()
+        if (joined) await exec(joined)
+      }
       if (serviceStarted) {
-        await exec(`${px}systemctl stop docker.service containerd.service 2>/dev/null || true`)
-        await exec(`${px}systemctl disable docker.service containerd.service 2>/dev/null || true`)
-        rollback.push('已停止并禁用 docker / containerd 服务')
+        await execIfAny(serviceStop(px, probe.initSystem))
+        rollback.push(`已停止并取消自启（${INIT_LABEL[probe.initSystem]}）`)
       }
       if (installedBins) {
         const names = [...DOCKER_BINS.map((b) => `${BIN_DIR}/${b}`), `${PLUGIN_DIR}/docker-compose`]
         await exec(`${px}rm -f ${names.map(sq).join(' ')}`)
-        await exec(`${px}rm -f ${sq(`${UNIT_DIR}/docker.service`)} ${sq(`${UNIT_DIR}/containerd.service`)}`)
-        await exec(`${px}systemctl daemon-reload 2>/dev/null || true`)
-        rollback.push('已移除本次安装的二进制与 systemd 单元')
+        await execIfAny(serviceRemove(px, probe.initSystem))
+        rollback.push('已移除本次安装的二进制与服务定义')
       }
       // 覆盖安装失败：把旧二进制放回去，能拉起来就拉起来，别让用户的服务停在半路
       if (oldBinsBackedUp) {
         const restore = DOCKER_BINS.map(
           (b) => `[ -f ${sq(OLD_BIN_DIR)}/${b} ] && ${px}cp -p ${sq(OLD_BIN_DIR)}/${b} ${BIN_DIR}/${b} || true`
         )
-        await exec(
-          [...restore, `${px}rm -rf ${sq(OLD_BIN_DIR)}`, `${px}systemctl daemon-reload 2>/dev/null || true`].join('\n')
-        )
+        await exec([...restore, `${px}rm -rf ${sq(OLD_BIN_DIR)}`].join('\n'))
         rollback.push('已还原 /usr/local/bin 里的旧二进制')
         if (probe.installedEnabled) {
-          await exec(`${px}systemctl enable docker.service 2>/dev/null || true`)
+          await execIfAny(serviceEnableOne(px, probe.initSystem))
         }
         if (probe.installedActive) {
-          await exec(`${px}systemctl start docker.service 2>/dev/null || true`)
+          await execIfAny(serviceStartOne(px, probe.initSystem))
           rollback.push('已尝试把原 Docker 服务重新拉起')
         }
       }

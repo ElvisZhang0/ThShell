@@ -165,6 +165,10 @@ async function pasteClipboard() {
     if (text) sendData(text)
   } catch {
     ElMessage.error('读取剪贴板失败')
+  } finally {
+    // 读剪贴板要走 IPC，是异步的；这中间焦点可能已经被右键菜单拿走。
+    // 不管有没有内容都把焦点还给终端，否则粘贴完光标是空心框、接着敲字全丢。
+    term?.focus()
   }
 }
 
@@ -294,6 +298,9 @@ function clearTerminal() {
 
 function openCtx(event: MouseEvent) {
   event.preventDefault()
+  // 在终端内边距（canvas 以外）上右键会让 textarea 失焦，
+  // 光标立刻变成空心框，用户以为终端"断开了"
+  term?.focus()
   ctx.value = {
     visible: true,
     x: Math.min(event.clientX, window.innerWidth - 170),
@@ -492,7 +499,9 @@ watch(
         />
         <el-button text size="small" @click="findPrev">上一个</el-button>
         <el-button text size="small" @click="findNext">下一个</el-button>
-        <el-icon class="s-close" @click="toggleSearch"><Close /></el-icon>
+        <el-tooltip content="关闭查找（Esc）" placement="bottom" :show-after="400">
+          <el-icon class="s-close" aria-label="关闭查找" @click="toggleSearch"><Close /></el-icon>
+        </el-tooltip>
       </div>
     </transition>
 
@@ -553,14 +562,11 @@ watch(
             spellcheck="false"
             placeholder="搜索命令或说明，如 端口 / 磁盘 / docker"
           />
-          <button
-            v-if="qpQuery"
-            class="qs-clear"
-            title="清空搜索（Esc）"
-            @click.stop="clearQpSearch"
-          >
-            <el-icon><Close /></el-icon>
-          </button>
+          <el-tooltip v-if="qpQuery" content="清空搜索（Esc）" placement="top" :show-after="400">
+            <button class="qs-clear" aria-label="清空搜索" @click.stop="clearQpSearch">
+              <el-icon><Close /></el-icon>
+            </button>
+          </el-tooltip>
         </div>
 
         <span class="qp-hint">
@@ -621,6 +627,7 @@ watch(
         v-if="ctx.visible"
         class="ctx-menu"
         :style="{ left: ctx.x + 'px', top: ctx.y + 'px' }"
+        @mousedown.prevent
         @click.stop
       >
         <div class="ctx-item" @click="copySelection(); closeCtx()">

@@ -163,7 +163,7 @@ onMounted(run)
   <div class="office">
     <div v-if="loading" class="office-loading">
       <el-icon class="is-loading"><Loading /></el-icon>
-      正在解析 {{ filename }}…
+      正在打开 {{ filename }}…
     </div>
 
     <el-alert
@@ -180,8 +180,7 @@ onMounted(run)
       <el-icon class="tip-icon"><Document /></el-icon>
       <h4>{{ filename }}</h4>
       <p>
-        <b>pptx / ppt / doc</b>（老二进制格式）目前没有可靠的浏览器端渲染器，
-        强行解析只会得到排版错乱的结果，所以这里不做预览。
+        <b>pptx / ppt / doc</b> 暂不支持在这里预览。
       </p>
       <p class="muted">
         本地文件：右键 →「用默认程序打开」，直接交给 Office / WPS。<br />

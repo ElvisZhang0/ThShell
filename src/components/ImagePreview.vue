@@ -126,21 +126,27 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
         {{ natural.w ? `${natural.w} × ${natural.h}` : '' }}
       </span>
       <span class="img-gap" />
-      <button class="img-btn" title="缩小" :disabled="scale <= MIN_SCALE" @click="zoomBy(-0.1)">
-        <el-icon><ZoomOut /></el-icon>
-      </button>
+      <el-tooltip content="缩小" placement="bottom" :show-after="400">
+        <button class="img-btn" aria-label="缩小" :disabled="scale <= MIN_SCALE" @click="zoomBy(-0.1)">
+          <el-icon><ZoomOut /></el-icon>
+        </button>
+      </el-tooltip>
       <span class="img-scale mono">{{ percent }}%</span>
-      <button class="img-btn" title="放大" :disabled="scale >= MAX_SCALE" @click="zoomBy(0.1)">
-        <el-icon><ZoomIn /></el-icon>
-      </button>
-      <button class="img-btn wide" title="缩放到适应窗口" @click="fit">适应窗口</button>
-      <button class="img-btn wide" title="按原始像素显示" @click="setActual">1:1</button>
+      <el-tooltip content="放大" placement="bottom" :show-after="400">
+        <button class="img-btn" aria-label="放大" :disabled="scale >= MAX_SCALE" @click="zoomBy(0.1)">
+          <el-icon><ZoomIn /></el-icon>
+        </button>
+      </el-tooltip>
+      <button class="img-btn wide" @click="fit">适应窗口</button>
+      <el-tooltip content="按原始像素显示" placement="bottom" :show-after="400">
+        <button class="img-btn wide" aria-label="1:1" @click="setActual">1:1</button>
+      </el-tooltip>
     </div>
 
     <div ref="scrollEl" class="img-scroll" @wheel="onWheel">
       <div v-if="loading" class="img-tip">
         <el-icon class="is-loading"><Loading /></el-icon>
-        正在解码 {{ filename }}…
+        正在加载 {{ filename }}…
       </div>
 
       <el-alert
@@ -178,16 +184,9 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
       <span class="img-meta">{{ imageMime(filename).replace('image/', '').toUpperCase() }}</span>
       <span class="img-hint">Ctrl / ⌘ + 滚轮缩放</span>
       <span class="img-gap" />
-      <el-button
-        v-if="!failed"
-        size="small"
-        text
-        :icon="RefreshLeft"
-        title="回到适应窗口"
-        @click="fit"
-      >
-        重置
-      </el-button>
+      <el-tooltip content="回到适应窗口" placement="top" :show-after="400">
+        <el-button v-if="!failed" size="small" text :icon="RefreshLeft" @click="fit">重置</el-button>
+      </el-tooltip>
     </div>
   </div>
 </template>

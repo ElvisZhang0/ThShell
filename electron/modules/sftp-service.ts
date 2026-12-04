@@ -424,8 +424,14 @@ export function createReporter(
       emit(false, undefined, true)
     },
     finish(error?: string, canceled?: boolean) {
-      // 成功时对齐到 total，进度条才会走满；失败/取消保留实际值，别把进度清零
-      if (!error && !canceled && total > 0) transferred = total
+      /*
+       * 这里**不能**把 transferred 对齐到 total。
+       *
+       * total 是估算的分母（Compose 导出传的是镜像原始大小，实际落盘的是 gzip 后的包，
+       * 差两三倍），对齐过去等于把估算值当成真实字节写进传输记录 —— 于是资源管理器里
+       * 133 MB 的包，列表里显示 412 MB。进度条走满由界面按 done 直接给 100%，
+       * 不需要在这里做假。
+       */
       if (error || canceled) speed = 0
       paused = false
       emit(true, error, true, canceled)

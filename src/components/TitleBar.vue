@@ -88,18 +88,24 @@ async function importConfig() {
 
     <!--
       侧边栏开关就固定在品牌右边：展开时是「收起」，收起时是「展开」。
-      只给图标不带文字 —— 标题栏左侧本来就空，一串汉字横在那儿太抢，文案全交给 title。
+      只给图标不带文字 —— 标题栏左侧本来就空，一串汉字横在那儿太抢，文案全交给 tooltip。
       放回标题栏而不是塞进侧边栏，是因为它得一直看得见：塞进侧边栏里的话，
       侧边栏一收起，按钮就跟着一起没了。
     -->
     <nav class="menubar">
-      <button
-        class="mb"
-        :title="props.collapsed ? '展开侧边栏（Ctrl+B）' : '收起侧边栏（Ctrl+B）'"
-        @click="emit('toggle-sidebar')"
+      <el-tooltip
+        :content="props.collapsed ? '展开侧边栏（Ctrl+B）' : '收起侧边栏（Ctrl+B）'"
+        placement="bottom"
+        :show-after="400"
       >
-        <el-icon><component :is="props.collapsed ? Expand : Fold" /></el-icon>
-      </button>
+        <button
+          class="mb"
+          :aria-label="props.collapsed ? '展开侧边栏' : '收起侧边栏'"
+          @click="emit('toggle-sidebar')"
+        >
+          <el-icon><component :is="props.collapsed ? Expand : Fold" /></el-icon>
+        </button>
+      </el-tooltip>
     </nav>
 
     <div class="spacer" />
@@ -107,52 +113,55 @@ async function importConfig() {
     <div class="actions">
       <!-- 本地终端放在"新建连接"前面：它是"随手开个本机 shell"，和"配一台服务器"是两件事，
            而且不占侧栏的任何配置，所以不加重色按钮抢主按钮的视觉焦点 -->
-      <el-button
-        size="small"
-        :icon="Monitor"
-        title="打开本机终端（Ctrl+`）"
-        @click="emit('new-local')"
-      >
-        终端
-      </el-button>
+      <el-tooltip content="打开本机终端（Ctrl+`）" placement="bottom" :show-after="400">
+        <el-button size="small" :icon="Monitor" @click="emit('new-local')">终端</el-button>
+      </el-tooltip>
       <el-button type="primary" size="small" :icon="Plus" @click="emit('new-server')">
         新建连接
       </el-button>
       <el-button size="small" :icon="Upload" @click="importConfig">导入</el-button>
-      <el-button size="small" :icon="Setting" circle title="设置" @click="emit('open-settings')" />
+      <el-tooltip content="设置" placement="bottom" :show-after="400">
+        <el-button size="small" :icon="Setting" circle aria-label="设置" @click="emit('open-settings')" />
+      </el-tooltip>
 
       <!-- 关于紧跟在设置后面：都是"这个应用本身"的入口，摆一起才好找 -->
       <div class="about-wrap">
-        <el-dropdown trigger="click" popper-class="tb-dropdown" @command="onMenu">
-          <el-button
-            size="small"
-            :icon="InfoFilled"
-            circle
-            :title="hasUpdate ? '有新版本可用 · 关于 / 检查更新 / 使用说明' : '关于 / 检查更新 / 使用说明'"
-          />
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="about">关于 ThShell</el-dropdown-item>
-              <el-dropdown-item command="update">
-                检查更新
-                <span v-if="hasUpdate" class="dot" />
-              </el-dropdown-item>
-              <el-dropdown-item command="help">使用说明</el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
+        <!--
+          tooltip 必须包在 el-dropdown **外面**：dropdown 要把默认插槽的元素当触发器，
+          中间隔一层 tooltip 后它拿不到真实元素（同 TransferDock 的「清空」按钮），
+          表现就是点了没反应。span 是真实 DOM，tooltip 挂在它上面即可。
+        -->
+        <el-tooltip
+          :content="
+            hasUpdate ? '有新版本可用 · 关于 / 检查更新 / 使用说明' : '关于 / 检查更新 / 使用说明'
+          "
+          placement="bottom"
+          :show-after="400"
+        >
+          <span class="about-trigger">
+            <el-dropdown trigger="click" popper-class="tb-dropdown" @command="onMenu">
+              <el-button size="small" :icon="InfoFilled" circle aria-label="关于" />
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="about">关于 ThShell</el-dropdown-item>
+                  <el-dropdown-item command="update">
+                    检查更新
+                    <span v-if="hasUpdate" class="dot" />
+                  </el-dropdown-item>
+                  <el-dropdown-item command="help">使用说明</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </span>
+        </el-tooltip>
         <!-- 发版提示：不弹窗，只在图标右上角点一个点 -->
         <span v-if="hasUpdate" class="about-dot" />
       </div>
 
       <!-- 打赏紧跟在关于后面：都是"和作者/应用本身"有关的入口，和设置那类操作分开 -->
-      <el-button
-        size="small"
-        :icon="Present"
-        circle
-        title="打赏 · 支持作者"
-        @click="emit('open-donate')"
-      />
+      <el-tooltip content="打赏 · 支持作者" placement="bottom" :show-after="400">
+        <el-button size="small" :icon="Present" circle aria-label="打赏" @click="emit('open-donate')" />
+      </el-tooltip>
     </div>
   </header>
 </template>
@@ -243,6 +252,11 @@ async function importConfig() {
 .about-wrap {
   position: relative;
   display: flex;
+}
+
+/* tooltip 的触发元素：把 el-dropdown 的真实 DOM 包住，自身不参与布局 */
+.about-trigger {
+  display: inline-flex;
 }
 
 .about-dot {

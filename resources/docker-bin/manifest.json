@@ -1,29 +1,137 @@
 {
-  "version": "docker-27.5.1 / compose-2.39.4",
-  "files": {
-    "x64/docker.tgz": {
-      "size": 76186310,
-      "sha256": "4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640"
+  "schemaVersion": 2,
+  "updatedAt": "2026-12-03",
+  "default": [
+    "x64",
+    "arm64",
+    "armhf"
+  ],
+  "archs": {
+    "x64": {
+      "label": "x86_64",
+      "tier": "core",
+      "docker": {
+        "version": "27.5.1",
+        "size": 76186310,
+        "sha256": "4f798b3ee1e0140eab5bf30b0edc4e84f4cdb53255a429dc3bbae9524845d640",
+        "url": "https://download.docker.com/linux/static/stable/x86_64/docker-27.5.1.tgz",
+        "mirror": "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable/x86_64/docker-27.5.1.tgz"
+      },
+      "compose": {
+        "version": "2.39.4",
+        "size": 76361386,
+        "sha256": "7af95166a730b87e172d4fc9aefea8725d3c6c7327d59149267b452114ddb7d4",
+        "url": "https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-x86_64",
+        "mirror": "https://ghfast.top/https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-x86_64"
+      }
     },
-    "x64/docker-compose": {
-      "size": 76361386,
-      "sha256": "7af95166a730b87e172d4fc9aefea8725d3c6c7327d59149267b452114ddb7d4"
+    "arm64": {
+      "label": "aarch64",
+      "tier": "core",
+      "docker": {
+        "version": "27.5.1",
+        "size": 70324483,
+        "sha256": "e6b53725a73763ab3f988c73f8772eaed429754c1a579db5ff11f21990fd1817",
+        "url": "https://download.docker.com/linux/static/stable/aarch64/docker-27.5.1.tgz",
+        "mirror": "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable/aarch64/docker-27.5.1.tgz"
+      },
+      "compose": {
+        "version": "2.39.4",
+        "size": 73455409,
+        "sha256": "49082844b87f03cdcd5f5bbef1ba8c9c897b7a2dfb80cea18d61ec8ca6117e0c",
+        "url": "https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-aarch64",
+        "mirror": "https://ghfast.top/https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-aarch64"
+      }
     },
-    "arm64/docker.tgz": {
-      "size": 70324483,
-      "sha256": "e6b53725a73763ab3f988c73f8772eaed429754c1a579db5ff11f21990fd1817"
+    "armhf": {
+      "label": "armv7l（32 位 ARM 硬浮点）",
+      "tier": "core",
+      "docker": {
+        "version": "27.5.1",
+        "size": 69439286,
+        "sha256": "d1aac79d0ea25ab2d7bac56398959d70b4a3c34b90db91842c841f0d7faf36c3",
+        "url": "https://download.docker.com/linux/static/stable/armhf/docker-27.5.1.tgz",
+        "mirror": "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable/armhf/docker-27.5.1.tgz"
+      },
+      "compose": {
+        "version": "2.39.4",
+        "size": 71622750,
+        "sha256": "c0d6fe1d2e1e3e8490804ef092793f3c0368c4458d0fcb86a7df8670a9d8ae78",
+        "url": "https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-armv7",
+        "mirror": "https://ghfast.top/https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-armv7"
+      }
     },
-    "arm64/docker-compose": {
-      "size": 73455409,
-      "sha256": "49082844b87f03cdcd5f5bbef1ba8c9c897b7a2dfb80cea18d61ec8ca6117e0c"
+    "armel": {
+      "label": "armv6l（32 位 ARM 软浮点，树莓派 1 / Zero）",
+      "tier": "extra",
+      "docker": {
+        "version": "27.5.1",
+        "size": 69455656,
+        "sha256": "1d16108ab37a9492ea051ff6991710fb394c43d427659642b0fabe2ccff82097",
+        "url": "https://download.docker.com/linux/static/stable/armel/docker-27.5.1.tgz",
+        "mirror": "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable/armel/docker-27.5.1.tgz"
+      },
+      "compose": {
+        "version": "2.39.4",
+        "size": 71623916,
+        "sha256": "e376f677087bc5d85a19d24765fea400f88de2d18577dab0dd746961fcfe8804",
+        "url": "https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-armv6",
+        "mirror": "https://ghfast.top/https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-armv6"
+      }
     },
-    "armhf/docker.tgz": {
-      "size": 69439286,
-      "sha256": "d1aac79d0ea25ab2d7bac56398959d70b4a3c34b90db91842c841f0d7faf36c3"
+    "ppc64le": {
+      "label": "ppc64le（POWER8+，IBM Power / OpenPOWER）",
+      "tier": "extra",
+      "docker": {
+        "version": "29.10.1",
+        "size": 71394783,
+        "sha256": "431f36bea426544239e95019e85a1d491b1b4817fd393fc5258fb2f000577791",
+        "url": "https://download.docker.com/linux/static/stable/ppc64le/docker-29.10.1.tgz",
+        "mirror": "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable/ppc64le/docker-29.10.1.tgz"
+      },
+      "compose": {
+        "version": "2.39.4",
+        "size": 75874872,
+        "sha256": "a731c350b577926b11b986d1e54e2332bdef3647c55c90931000ad9e8434d0cc",
+        "url": "https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-ppc64le",
+        "mirror": "https://ghfast.top/https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-ppc64le"
+      }
     },
-    "armhf/docker-compose": {
-      "size": 71622750,
-      "sha256": "c0d6fe1d2e1e3e8490804ef092793f3c0368c4458d0fcb86a7df8670a9d8ae78"
+    "s390x": {
+      "label": "s390x（IBM Z 大型机）",
+      "tier": "extra",
+      "docker": {
+        "version": "29.10.1",
+        "size": 76588592,
+        "sha256": "c161754580a9e74a8af85a78b9ee7c79a5971676c28113b88f117cafd8036728",
+        "url": "https://download.docker.com/linux/static/stable/s390x/docker-29.10.1.tgz",
+        "mirror": "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable/s390x/docker-29.10.1.tgz"
+      },
+      "compose": {
+        "version": "2.39.4",
+        "size": 80526659,
+        "sha256": "4e32f5c43ffe7564d9a39f78d502fbdc17904e1b62add9c7939ec3bbd6de1af9",
+        "url": "https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-s390x",
+        "mirror": "https://ghfast.top/https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-s390x"
+      }
+    },
+    "riscv64": {
+      "label": "riscv64（RISC-V 64 位）",
+      "tier": "extra",
+      "docker": {
+        "version": "29.10.1",
+        "size": 73509824,
+        "sha256": "f30e9d9f642feaf4bc175d8c114f4b0bd4fa0032f2352ffbc1d3269592b9c6bf",
+        "url": "https://download.docker.com/linux/static/stable/riscv64/docker-29.10.1.tgz",
+        "mirror": "https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable/riscv64/docker-29.10.1.tgz"
+      },
+      "compose": {
+        "version": "2.39.4",
+        "size": 73717696,
+        "sha256": "a7081ade7067a5486a81514d50adec82337e14cdcea5f2127edd6e45905fc0fa",
+        "url": "https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-riscv64",
+        "mirror": "https://ghfast.top/https://github.com/docker/compose/releases/download/v2.39.4/docker-compose-linux-riscv64"
+      }
     }
   }
 }

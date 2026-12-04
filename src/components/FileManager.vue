@@ -37,6 +37,7 @@ import {
 } from '../utils/editable'
 import { isImageFile, isViewableImage, kindLabel, kindOf } from '../utils/file-kind'
 import FileContextMenu from './FileContextMenu.vue'
+import PermDialog from './PermDialog.vue'
 import CodeEditor from './CodeEditor.vue'
 import RenameIcon from './RenameIcon.vue'
 import FileTypeIcon from './FileTypeIcon.vue'
@@ -107,6 +108,12 @@ const editDialog = ref({
    * 编辑器只读 + 保存按钮禁用 —— 不要让人改半天点保存才吃一个 Permission denied。
    */
   writable: true,
+  /**
+   * 只读的原因（非空就替代「只读 · 无写权限」那行文案）。
+   * 目前只有一种：文件不是 UTF-8（多半是 GBK），按 UTF-8 读出来全是替换字符，
+   * 这时候让它可写 = 保存一次就把整个文件改成 UTF-8，属于静默损坏。
+   */
+  readonlyReason: '',
   /**
    * 读进来时的编码。Windows 的 .ini / .reg 常常是 UTF-16，
    * 保存要按原样写回去，否则读它的老程序整份乱码。
@@ -421,6 +428,8 @@ const menuItems = computed<MenuItem[]>(() => {
   items.push({ key: 'copyPath', label: '复制远程路径', icon: 'copy' })
   items.push({ key: 'copyName', label: '复制名称', icon: 'copy' })
   items.push(SEP)
+  // 权限是远端的写操作，本地那一栏没有这一项
+  items.push({ key: 'perm', label: '权限与属主…', icon: 'lock' })
   items.push({ key: 'properties', label: '属性', icon: 'info' })
   items.push(SEP)
   items.push({ key: 'rename', label: '重命名', kbd: 'F2', icon: 'rename' })
@@ -437,6 +446,13 @@ const propDialog = ref({
 
 function openProperties(side: 'local' | 'remote', entry: FileEntry) {
   propDialog.value = { visible: true, side, entry }
+}
+
+/** 权限弹窗：只对远程路径（chmod / chown 只能跑在服务器上） */
+const permDialog = ref({ visible: false, path: '' })
+
+function openPerm(entry: FileEntry) {
+  permDialog.value = { visible: true, path: entry.path }
 }
 
 /** POSIX 权限位转成 rwxr-xr-x (755) 这种人人都能读的形式 */
@@ -746,6 +762,9 @@ async function onMenuPick(key: string) {
     case 'copyName':
       if (target) await copyText(target.name, '已复制名称')
       return
+    case 'perm':
+      if (target && side === 'remote') openPerm(target)
+      return
     case 'properties':
       if (target) openProperties(side, target)
       return
@@ -999,6 +1018,13 @@ async function openInEditor(side: 'local' | 'remote', entry: FileEntry) {
       side === 'local'
         ? await window.api.local.readFile(entry.path)
         : await window.api.sftp.readFile(props.tab.sessionId, entry.path)
+    /**
+     * 非 UTF-8 检测：内置编辑器只认 UTF-8 / 带 BOM 的 UTF-16，GBK 文件按 UTF-8 解出来
+     * 是成片的 U+FFFD。内容能显示（至少能看个大概），但**绝不能可写** ——
+     * 保存一次就会把整份文件覆写成 UTF-8，服务器上读它的程序与中文全废。
+     * 宁可只读 + 说明，也不让用户在不知情的情况下改坏文件。
+     */
+    const lossy = text.content.includes('\uFFFD')
     // 读到了内容再问权限：连读都失败的话弹窗根本不该开，没必要多跑一次探测
     let writable = true
     try {
@@ -1018,11 +1044,18 @@ async function openInEditor(side: 'local' | 'remote', entry: FileEntry) {
       content: text.content,
       original: text.content,
       saving: false,
-      writable,
+      writable: writable && !lossy,
+      readonlyReason: lossy ? '只读 · 非 UTF-8 编码' : '',
       encoding: text.encoding,
       bom: text.bom,
       // markdown 默认分栏，其它文件没有预览栏
       viewMode: isMarkdown(entry.name) ? 'split' : 'editor'
+    }
+    if (lossy) {
+      ElMessage.warning(
+        '这个文件不是 UTF-8（多半是 GBK/GB18030），已按只读打开：直接保存会把整份内容改写成 UTF-8。' +
+          '需要修改请先在服务器上 iconv 转码，或下载到本地用支持 GBK 的编辑器改。'
+      )
     }
   } catch (err) {
     ElMessage.error('读取失败：' + cleanError(err))
@@ -1721,7 +1754,9 @@ onBeforeUnmount(() => {
           <el-icon v-if="editWin.mode === 'min'" class="min-ico"><EditPen /></el-icon>
           <span class="edit-name mono truncate" :title="editDialog.path">{{ editDialog.name }}</span>
           <!-- 没写权限时先说清楚，别等用户改完点保存才发现 -->
-          <span v-if="!editDialog.writable" class="edit-ro">只读 · 无写权限</span>
+          <span v-if="!editDialog.writable" class="edit-ro">{{
+            editDialog.readonlyReason || '只读 · 无写权限'
+          }}</span>
           <!-- UTF-16 的文件单独标一下：以前它会被当成二进制挡在门外 -->
           <span v-if="editDialog.encoding !== 'utf-8'" class="edit-enc mono">
             {{ editEncodingLabel }}
@@ -1783,7 +1818,7 @@ onBeforeUnmount(() => {
         <div class="edit-foot">
           <span class="edit-meta mono">
             {{ editBytes }} 字节 · {{ editEncodingLabel }} ·
-            {{ editDialog.writable ? 'Ctrl+S 保存' : '只读，无写权限' }} · Ctrl+F 查找
+            {{ editDialog.writable ? 'Ctrl+S 保存' : editDialog.readonlyReason || '只读，无写权限' }} · Ctrl+F 查找
           </span>
           <div class="edit-actions">
             <el-button @click="handleEditClose(() => (editDialog.visible = false))">关闭</el-button>
@@ -1793,7 +1828,11 @@ onBeforeUnmount(() => {
             -->
             <el-tooltip
               :disabled="editDialog.writable"
-              content="当前用户没有这个文件的写权限，保存不可用"
+              :content="
+                editDialog.readonlyReason
+                  ? '文件不是 UTF-8 编码，保存会把整份内容改成 UTF-8，已禁用保存'
+                  : '当前用户没有这个文件的写权限，保存不可用'
+              "
               placement="top"
             >
               <span class="save-slot">
@@ -1956,6 +1995,14 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </el-dialog>
+
+    <!-- 权限与属主（远端路径） -->
+    <PermDialog
+      v-model="permDialog.visible"
+      :session-id="props.tab.sessionId"
+      :path="permDialog.path"
+      @changed="loadRemote()"
+    />
 
     <!-- 右键菜单 -->
     <FileContextMenu

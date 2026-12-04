@@ -19,8 +19,10 @@ const SEP = '\x1f'
 const mark = (tag: string): string => `printf '\\037${tag}\\037\\n'`
 
 const SCRIPT = `export LC_ALL=C
+${mark('PSFMT')}
+if ps -ww -eo pid=,nlwp= >/dev/null 2>&1; then echo full; else echo basic; fi
 ${mark('PS')}
-ps -ww -eo pid=,ppid=,user=,stat=,nlwp=,rss=,pcpu=,args= 2>&1
+ps -ww -eo pid=,ppid=,user=,stat=,nlwp=,rss=,pcpu=,args= 2>/dev/null || ps -ww -eo pid=,ppid=,user=,stat=,rss=,pcpu=,args= 2>/dev/null
 ${mark('TICKS')}
 awk '{print $1" "$14+$15}' /proc/[0-9]*/stat 2>/dev/null
 ${mark('CPU')}
@@ -71,6 +73,13 @@ const prevMap = new Map<string, PrevState>()
 /** `ps -eo pid,ppid,user,stat,nlwp,rss,pcpu,args` 的一行 */
 const PS_LINE = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s*(.*)$/
 
+/**
+ * 没有 `nlwp` 的实现（BusyBox ps、部分精简 procps）少一列。
+ * 列位置一变，按固定下标读就会把 rss 当成线程数、把 pcpu 当成 rss，
+ * 所以两种格式分开解析，缺的那一列按 0 处理，界面显示「—」而不是错数。
+ */
+const PS_LINE_NO_LWP = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+([\d.]+)\s*(.*)$/
+
 interface RawProc {
   pid: number
   ppid: number
@@ -94,11 +103,12 @@ function trimCmd(cmd: string): string {
   return cmd.length > CMD_MAX ? `${cmd.slice(0, CMD_MAX)}…` : cmd
 }
 
-function parsePs(raw: string): RawProc[] {
+function parsePs(raw: string, hasThreads = true): RawProc[] {
   const out: RawProc[] = []
+  const re = hasThreads ? PS_LINE : PS_LINE_NO_LWP
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue
-    const m = PS_LINE.exec(line)
+    const m = re.exec(line)
     if (!m) continue
     const pid = Number(m[1])
     if (!Number.isFinite(pid) || pid <= 0) continue
@@ -107,13 +117,13 @@ function parsePs(raw: string): RawProc[] {
       ppid: Number(m[2]) || 0,
       user: m[3],
       stat: m[4],
-      threads: Number(m[5]) || 0,
-      rss: Number(m[6]) || 0,
-      pcpu: Number(m[7]) || 0,
+      threads: hasThreads ? Number(m[5]) || 0 : 0,
+      rss: Number(hasThreads ? m[6] : m[5]) || 0,
+      pcpu: Number(hasThreads ? m[7] : m[6]) || 0,
       // java 的 args 能到几 KB：整台机器几百个进程时，一趟 IPC 就是好几 MB，
       // 而界面只有一行、靠省略号截断显示。留 400 字符够认出是哪个服务，
       // 再多就是纯搬运 —— 传输、解析、DOM 文本全都白花钱。
-      cmd: trimCmd((m[8] || '').trim())
+      cmd: trimCmd((m[hasThreads ? 8 : 7] || '').trim())
     })
   }
   return out
@@ -148,9 +158,12 @@ export async function collectProcesses(
     return i >= 0 ? (parts[i + 1] ?? '').trim() : ''
   }
 
-  const raw = parsePs(seg('PS'))
+  const hasThreads = seg('PSFMT') !== 'basic'
+  const raw = parsePs(seg('PS'), hasThreads)
   if (!raw.length) {
-    throw new Error('ps 没有返回任何进程：这台机器的 ps 可能是 BusyBox 版，装 procps 后可用')
+    throw new Error(
+      'ps 没有返回任何进程：这台机器的 ps 不支持 -eo 输出（BusyBox 精简版），装 procps 后可用'
+    )
   }
 
   // ---- 每进程累计 CPU ticks（utime + stime）----

@@ -211,13 +211,11 @@ function activeOf(serverId: string): boolean {
           </el-icon>
           <span class="group-name truncate">{{ entry.group.name }}</span>
           <span class="count">{{ entry.servers.length }}</span>
-          <el-icon
-            class="group-add"
-            title="在此分组新建连接"
-            @click.stop="emit('new-server')"
-          >
-            <Plus />
-          </el-icon>
+          <el-tooltip content="在此分组新建连接" placement="top" :show-after="400">
+            <el-icon class="group-add" aria-label="在此分组新建连接" @click.stop="emit('new-server')">
+              <Plus />
+            </el-icon>
+          </el-tooltip>
         </div>
 
         <transition name="fold">

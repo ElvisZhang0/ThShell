@@ -19,6 +19,7 @@ export type OpIconName =
   | 'terminal'
   | 'logs'
   | 'detail'
+  | 'pull'
   | 'remove'
 
 defineProps<{ name: OpIconName }>()
@@ -79,6 +80,19 @@ defineProps<{ name: OpIconName }>()
       <circle cx="12" cy="12" r="8.6" />
       <path d="M12 16.4v-4.8" />
       <path d="M12 8.2h.01" stroke-width="2.4" />
+    </template>
+
+    <!--
+      拉取镜像：一个包（镜像）里向下的箭头。
+      原来画的是「箭头落进托盘」（= 下载成本地文件），和右边「导出项目」的图标几乎是同一个
+      图形 —— 一排按钮里分不清哪个把镜像拉进来、哪个把项目打包送出去。
+      凡是「横线 + 箭头」的组合都躲不开那个托盘，所以这里换掉整个构图：外框是镜像/包，
+      箭头朝下表示"取到本机"，与导出、重启、删除四个形状互不相似。
+    -->
+    <template v-else-if="name === 'pull'">
+      <rect x="4.6" y="4.2" width="14.8" height="15.6" rx="2.2" />
+      <path d="M12 8.6v7.2" />
+      <path d="M9.2 12.8 12 15.6l2.8-2.8" />
     </template>
 
     <!-- 删除：垃圾桶 -->

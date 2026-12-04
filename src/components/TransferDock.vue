@@ -102,10 +102,14 @@ function openRowMenu(event: MouseEvent, rec: TransferRecord): void {
   ctxX.value = event.clientX
   ctxY.value = event.clientY
   ctxItems.value = [
+    // 分隔线只在上面真有一项时才给：上传记录只有「删除记录」一项，
+    // 再顶一条横线就是菜单顶上凭空一道白线（截图里那种）
     ...(rec.direction === 'download'
-      ? [{ key: 'reveal', label: '在资源管理器中打开', icon: 'reveal' }]
+      ? [
+          { key: 'reveal', label: '在资源管理器中打开', icon: 'reveal' },
+          { key: 'sep' }
+        ]
       : []),
-    { key: 'sep' },
     { key: 'delete', label: '删除记录', icon: 'delete', danger: true }
   ]
   ctxVisible.value = true
@@ -277,7 +281,7 @@ onBeforeUnmount(() => {
       class="head"
       role="button"
       tabindex="0"
-      :title="open ? '点一下收起 · 上下拖动可调整记录区高度' : '展开传输记录'"
+      :aria-label="open ? '收起传输记录' : '展开传输记录'"
       @click="toggle"
       @pointerdown="onHeadDown"
       @keydown.enter.prevent="toggle"
@@ -305,12 +309,23 @@ onBeforeUnmount(() => {
         @confirm="store.clearTransferLog()"
       >
         <template #reference>
-          <!-- 点它不该顺手把面板收起来 -->
-          <button class="h-btn" title="清空记录" @click.stop>清空</button>
+          <!--
+            这里**不能**再包 el-tooltip：popconfirm 要求 reference 是真实 DOM 元素，
+            中间隔一层 tooltip 后它拿不到触发元素，点了什么都不会发生（气泡不出来）。
+            按钮文字本身就是「清空」，不需要额外提示。
+            点它不该顺手把面板收起来 → 只阻止冒泡。
+          -->
+          <button class="h-btn" aria-label="清空传输记录" @click.stop>清空</button>
         </template>
       </el-popconfirm>
 
-      <el-icon class="h-chev" :class="{ up: open }"><ArrowDown /></el-icon>
+      <el-tooltip
+        :content="open ? '点一下收起 · 上下拖动可调整记录区高度' : '展开传输记录'"
+        placement="top"
+        :show-after="400"
+      >
+        <el-icon class="h-chev" :class="{ up: open }"><ArrowDown /></el-icon>
+      </el-tooltip>
     </div>
 
     <div v-if="open" ref="listEl" class="dock-list" :class="{ manual }" :style="{ '--dock-h': height + 'px' }">
@@ -332,40 +347,57 @@ onBeforeUnmount(() => {
           <div class="l1">
             <span class="name truncate">{{ item.filename }}</span>
             <span class="m speed mono">{{ item.done ? '' : formatSpeed(item.speed) }}</span>
-            <span class="m pct mono">{{ percentOf(item) }}%</span>
+            <span class="m pct mono">{{ item.total ? percentOf(item) + '%' : '—' }}</span>
 
             <!--
               暂停 / 继续 / 取消只在"还没结束"时给。
               done 那一帧（成功后界面还会挂 1.2 秒）再给按钮，点了也不会有反应，纯属误导。
             -->
             <span v-if="!item.done" class="ctl">
-              <button
-                class="c-btn"
-                :title="item.paused ? '继续传输' : '暂停传输'"
-                @click.stop="
-                  item.paused ? store.resumeTransfer(item.transferId) : store.pauseTransfer(item.transferId)
-                "
+              <el-tooltip
+                :content="item.paused ? '继续传输' : '暂停传输'"
+                placement="top"
+                :show-after="400"
               >
-                <el-icon>
-                  <VideoPlay v-if="item.paused" />
-                  <VideoPause v-else />
-                </el-icon>
-              </button>
-              <button class="c-btn danger" title="取消传输" @click.stop="store.cancelTransfer(item.transferId)">
-                <el-icon><Close /></el-icon>
-              </button>
+                <button
+                  class="c-btn"
+                  :aria-label="item.paused ? '继续传输' : '暂停传输'"
+                  @click.stop="
+                    item.paused ? store.resumeTransfer(item.transferId) : store.pauseTransfer(item.transferId)
+                  "
+                >
+                  <el-icon>
+                    <VideoPlay v-if="item.paused" />
+                    <VideoPause v-else />
+                  </el-icon>
+                </button>
+              </el-tooltip>
+              <el-tooltip content="取消传输" placement="top" :show-after="400">
+                <button class="c-btn danger" aria-label="取消传输" @click.stop="store.cancelTransfer(item.transferId)">
+                  <el-icon><Close /></el-icon>
+                </button>
+              </el-tooltip>
             </span>
           </div>
           <div class="l1">
+            <!--
+              总量未知才走 indeterminate 条纹，不报凭空的百分比（猜错的分母会让进度条
+              一上来就冲满再卡住）。现在只有一种情况会走到这里：Compose 导出时 /tmp
+              放不下整包、退回边压边传 —— 正常路径已经先打包拿到真实字节了。
+            -->
             <el-progress
               class="bar"
+              :indeterminate="!item.total"
               :percentage="percentOf(item)"
               :status="item.error ? 'exception' : item.canceled ? 'warning' : item.done ? 'success' : undefined"
               :stroke-width="4"
               :show-text="false"
             />
             <span class="m bytes mono">
-              {{ formatSize(item.transferred, false) }} / {{ formatSize(item.total, false) }}
+              <template v-if="item.total">
+                {{ formatSize(item.transferred, false) }} / {{ formatSize(item.total, false) }}
+              </template>
+              <template v-else>{{ formatSize(item.transferred, false) }}</template>
             </span>
             <span class="m eta mono">{{ formatEta(item) }}</span>
             <span class="m state">{{ transferState(item) }}</span>

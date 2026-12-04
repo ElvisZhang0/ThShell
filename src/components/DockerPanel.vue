@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
   Box,
   Coin,
   DocumentCopy,
@@ -10,6 +13,7 @@ import {
   Grid,
   InfoFilled,
   Loading,
+  QuestionFilled,
   Refresh,
   Search,
   Upload,
@@ -19,11 +23,14 @@ import OpIcon from './OpIcon.vue'
 import DataRootDialog from './DataRootDialog.vue'
 import RegistryDialog from './RegistryDialog.vue'
 import InstallDockerDialog from './InstallDockerDialog.vue'
+import ComposeExportDialog from './ComposeExportDialog.vue'
+import ComposeImportDialog from './ComposeImportDialog.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { Tab } from '../stores/app'
 import { cleanError } from '../stores/app'
 import { usePaneBusy } from '../utils/pane-busy'
 import type {
+  ComposeAction,
   DockerComposeProject,
   DockerContainer,
   DockerContainerDetail,
@@ -97,6 +104,156 @@ const images = ref<DockerImage[]>([])
 const networks = ref<DockerNetwork[]>([])
 const volumes = ref<DockerVolume[]>([])
 const compose = ref<DockerComposeProject[]>([])
+/** 导出 Compose 项目：弹窗里选「只导定义」还是「连同镜像」 */
+const composeExportVisible = ref(false)
+const composeExportTarget = ref<DockerComposeProject | null>(null)
+/**
+ * 正在后台导出的项目名。
+ * 弹窗在选完位置后就关了，按钮本身不会 disabled（那样悬停提示也弹不出来），
+ * 所以再点同一行时靠它拦一句，避免同一项目并行导出两份。
+ */
+const composeExporting = ref<string[]>([])
+/** 导入 Compose 项目：先选本地归档，再在弹窗里跑步骤条 */
+const composeImportVisible = ref(false)
+const composeImportPath = ref('')
+
+function openComposeExport(p: DockerComposeProject) {
+  // 后台正在导出的项目：再点一次只会起第二个任务，进度条里两条互相拖慢
+  if (composeExporting.value.includes(p.name)) {
+    ElMessage.info(`${p.name} 正在后台导出，进度见底部「传输」面板`)
+    return
+  }
+  composeExportTarget.value = p
+  composeExportVisible.value = true
+}
+
+async function importCompose() {
+  const sid = sessionId()
+  if (!sid) return
+  const paths = await window.api.dialog.pickFiles([
+    { name: 'Compose 项目包', extensions: ['tar', 'gz', 'tgz'] },
+    { name: '所有文件', extensions: ['*'] }
+  ])
+  if (!paths.length) return
+  composeImportPath.value = paths[0]
+  composeImportVisible.value = true
+}
+
+/* ---------------- Compose 项目：启停 / 拉取 / 服务列表 ---------------- */
+
+/** 展开了服务的项目名（一次只展开一个，行里塞多个会把概览撑得很长） */
+const composeOpen = ref('')
+const composeSvcs = ref<Record<string, DockerContainer[]>>({})
+const composeSvcsLoading = ref('')
+
+const COMPOSE_ACT_LABEL: Record<ComposeAction, string> = {
+  up: '启动',
+  down: '停止并移除',
+  stop: '停止',
+  start: '启动',
+  restart: '重启',
+  pull: '拉取镜像'
+}
+
+/** compose ls 的 ConfigFiles 是一行逗号分隔的多个路径 */
+function composeFiles(p: DockerComposeProject): string[] {
+  return (p.configFiles || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+async function loadComposeServices(p: DockerComposeProject) {
+  const sid = sessionId()
+  if (!sid) return
+  composeSvcsLoading.value = p.name
+  try {
+    const list = await window.api.docker.composeServices(sid, p.name)
+    composeSvcs.value = { ...composeSvcs.value, [p.name]: list }
+  } catch (err) {
+    ElMessage.error(cleanError(err))
+  } finally {
+    composeSvcsLoading.value = ''
+  }
+}
+
+async function toggleCompose(p: DockerComposeProject) {
+  if (composeOpen.value === p.name) {
+    composeOpen.value = ''
+    return
+  }
+  composeOpen.value = p.name
+  await loadComposeServices(p)
+}
+
+/**
+ * 项目级动作。
+ *
+ * 停止/重启会打断连接，down 还会删掉容器，都要确认；up 和 pull 不拦。
+ * busy 用 `compose-<项目名>` 而不是项目名，避免和容器动作的 busy（容器 id）撞车。
+ */
+async function composeAct(p: DockerComposeProject, action: ComposeAction) {
+  const sid = sessionId()
+  if (!sid || busy.value) return
+  const verb = COMPOSE_ACT_LABEL[action]
+
+  if (action === 'down' || action === 'restart' || action === 'stop') {
+    const detail =
+      action === 'down'
+        ? `停止 ${p.name} 的所有服务，并删除这些容器与项目网络。\n\n数据卷会保留，但容器内没挂出来的改动会丢。`
+        : `${verb} ${p.name} 下的所有服务？\n\n正在使用这些服务的连接会短暂中断。`
+    try {
+      await ElMessageBox.confirm(detail, `${verb} Compose 项目`, {
+        type: action === 'down' ? 'error' : 'warning',
+        confirmButtonText: action === 'down' ? '停止并移除' : verb,
+        cancelButtonText: '取消'
+      })
+    } catch {
+      return
+    }
+  }
+
+  busy.value = `compose-${p.name}`
+  try {
+    const out = await window.api.docker.composeAction(sid, {
+      name: p.name,
+      configFiles: composeFiles(p),
+      action
+    })
+    // compose 的输出可能有十几行（每个容器一行），toast 里只留最后一句有信息量的
+    const tail = out.split('\n').map((s) => s.trim()).filter(Boolean).slice(-1)[0]
+    if (action === 'pull') {
+      // pull 只换镜像层，容器还在用旧镜像跑着 —— 不说清楚用户会以为拉完就生效了
+      ElMessage.info('镜像已拉取，重启项目后才会用上新镜像')
+    } else {
+      ElMessage.success(tail || `${verb}完成`)
+    }
+    await loadSub('overview', true)
+    containers.value = await window.api.docker.containers(sid)
+    if (composeOpen.value === p.name) await loadComposeServices(p)
+  } catch (err) {
+    ElMessage.error(cleanError(err))
+    await loadSub('overview', true)
+  } finally {
+    busy.value = ''
+  }
+}
+
+/** 展开区里对单个服务做动作：复用容器动作，完事再刷一次这个项目的服务列表 */
+async function composeSvcAct(c: DockerContainer, action: 'start' | 'stop' | 'restart') {
+  const name = composeOpen.value
+  await act(c, action)
+  const p = compose.value.find((x) => x.name === name)
+  if (p && composeOpen.value === name) await loadComposeServices(p)
+}
+
+/** compose 服务的名字在标签里（容器名是 <项目>-<服务>-<序号>，序号会变，不适合当标识） */
+function composeServiceName(c: DockerContainer): string {
+  const m = /(?:^|,)com\.docker\.compose\.service=([^,]+)/.exec(c.labels || '')
+  return m ? m[1] : c.name
+}
+
+/* ---------------- 列表 ---------------- */
 
 const keyword = ref('')
 const onlyRunning = ref(false)
@@ -269,22 +426,70 @@ const pausedCount = computed(() => containers.value.filter((c) => c.state === 'p
 const stoppedCount = computed(
   () => containers.value.length - runningCount.value - pausedCount.value
 )
-const totalReclaimable = computed(() => {
-  const rows = overview.value?.df ?? []
-  let bytes = 0
-  for (const row of rows) {
-    const m = /([\d.]+)\s*([kKmMgGtT]?B)/.exec(row.reclaimable)
-    if (!m) continue
-    const n = Number(m[1])
-    const unit = m[2].toUpperCase()
-    const scale: Record<string, number> = { B: 1, KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12 }
-    bytes += n * (scale[unit] ?? 1)
-  }
-  if (!bytes) return ''
+/**
+ * docker CLI 的输出全是英文，直接把最后一行丢给用户看很突兀
+ * （典型的就是「Total reclaimed space: 0B」）。这里只从里面取数字，
+ * 文案一律在渲染层用中文重新组织。
+ */
+const SIZE_SCALE: Record<string, number> = { B: 1, KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12, PB: 1e15 }
+
+function parseDockerSize(text: string): number | null {
+  const m = /([\d.]+)\s*([kKmMgGtTpP]?B)\b/.exec(text)
+  if (!m) return null
+  const n = Number(m[1])
+  return Number.isFinite(n) ? n * (SIZE_SCALE[m[2].toUpperCase()] ?? 1) : null
+}
+
+function humanSize(bytes: number): string {
   if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`
-  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(0)} MB`
-  return `${(bytes / 1e3).toFixed(0)} KB`
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`
+  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(0)} KB`
+  return `${Math.max(0, Math.round(bytes))} B`
+}
+
+const totalReclaimable = computed(() => {
+  let bytes = 0
+  for (const row of overview.value?.df ?? []) {
+    const n = parseDockerSize(row.reclaimable)
+    if (n) bytes += n
+  }
+  return bytes ? humanSize(bytes) : ''
 })
+
+/** docker system df 的 Type 和 compose ls 的状态也都是英文的，表头既然是中文就一并对齐 */
+const DF_LABEL: Record<string, string> = {
+  Images: '镜像',
+  Containers: '容器',
+  'Local Volumes': '本地卷',
+  'Build Cache': '构建缓存'
+}
+function dfLabel(type: string): string {
+  return DF_LABEL[type] ?? type
+}
+
+const COMPOSE_STATE: Record<string, string> = {
+  running: '运行中',
+  exited: '已停止',
+  paused: '已暂停',
+  restarting: '重启中',
+  created: '已创建',
+  dead: '异常'
+}
+/** 「running(4)」→「运行中(4)」；不认识的状态原样返回，别把信息吞了 */
+function composeStatus(status: string): string {
+  return status.replace(/^([a-z]+)/i, (w) => COMPOSE_STATE[w.toLowerCase()] ?? w)
+}
+
+/**
+ * 可回收量逐类拆开：总一个是「6.7 GB」，鼠标移上去要能说清这 6.7 GB 在哪儿 ——
+ * 镜像占大头还是卷占大头，决定了该点哪个清理按钮。
+ */
+const reclaimRows = computed(() =>
+  (overview.value?.df ?? [])
+    .map((row) => ({ label: dfLabel(row.type), bytes: parseDockerSize(row.reclaimable) ?? 0 }))
+    .filter((r) => r.bytes > 0)
+    .map((r) => ({ label: r.label, size: humanSize(r.bytes) }))
+)
 
 const filteredContainers = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -907,7 +1112,9 @@ async function pullImage() {
   pulling.value = true
   try {
     const out = await window.api.docker.pullImage(sid, ref0)
-    ElMessage.success(`拉取完成：${out.split('\n').pop() || ref0}`)
+    // 末行是「Status: Downloaded newer image for nginx:latest」，只判状态，不复读英文
+    const upToDate = /up to date|Image is up to date/i.test(out)
+    ElMessage.success(upToDate ? `镜像已是最新：${ref0}` : `拉取完成：${ref0}`)
     pullRef.value = ''
     await loadSub('images', true)
     overview.value = await window.api.docker.overview(sid)
@@ -1007,7 +1214,8 @@ async function importImage() {
   const sid = sessionId()
   if (!sid) return
   const paths = await window.api.dialog.pickFiles([
-    { name: 'Docker 镜像包', extensions: ['tar'] },
+    // docker load 自己也吃 gzip 过的归档（docker save | gzip），别只放 tar 出来
+    { name: 'Docker 镜像包', extensions: ['tar', 'gz', 'tgz'] },
     { name: '所有文件', extensions: ['*'] }
   ])
   if (!paths.length) return
@@ -1023,10 +1231,28 @@ async function importOne(sid: string, localPath: string) {
       ElMessage.info('已取消导入')
       return
     }
-    ElMessage.success(`镜像导入完成：${out.split('\n').pop() || ''}`)
+    // docker load 的收尾是「Loaded image: xxx」或「Loaded image ID: sha256:…」
+    const loaded = out
+      .split('\n')
+      .map((l) => /Loaded image(?: ID)?:\s*(\S+)/.exec(l)?.[1])
+      .filter((v): v is string => !!v)
+    if (loaded.length > 1) ElMessage.success(`已导入 ${loaded.length} 个镜像`)
+    else if (loaded.length === 1) {
+      const id = loaded[0]
+      ElMessage.success(
+        id.startsWith('sha256:') ? `已导入镜像（ID ${id.slice(7, 19)}）` : `已导入镜像 ${id}`
+      )
+    } else ElMessage.success('镜像导入完成')
     scheduleImageRefresh(sid)
   } catch (err) {
-    ElMessage.error(cleanError(err))
+    const msg = cleanError(err)
+    // 选错文件（把 Compose 项目包当成镜像包）时这话有两三行，toast 里挤成一团看不清
+    if (msg.includes('Compose 项目的导出包')) {
+      ElMessageBox.alert(msg, '这个文件不是镜像包', {
+        type: 'warning',
+        confirmButtonText: '知道了'
+      }).catch(() => {})
+    } else ElMessage.error(msg)
   } finally {
     removeTask(taskId)
   }
@@ -1115,10 +1341,10 @@ async function prune(target: 'container' | 'image' | 'volume' | 'builder' | 'all
   if (!sid) return
   const label: Record<string, string> = {
     container: '所有已停止的容器',
-    image: '所有悬空镜像（无标签层）',
+    image: '所有未被容器使用的镜像（含已拉取但没在跑的，再启动需重新 build 或 pull）',
     volume: '所有未被使用的卷（数据会丢）',
     builder: '所有构建缓存',
-    all: '已停止容器 + 悬空镜像 + 构建缓存'
+    all: '已停止容器 + 未使用镜像 + 构建缓存（不含卷）'
   }
   try {
     await ElMessageBox.confirm(`确定清理${label[target]}吗？操作不可恢复。`, '清理资源', {
@@ -1132,7 +1358,19 @@ async function prune(target: 'container' | 'image' | 'volume' | 'builder' | 'all
   busy.value = `prune-${target}`
   try {
     const out = await window.api.docker.prune(sid, target)
-    ElMessage.success(out.split('\n').pop() || '清理完成')
+    // docker 收尾行是「Total reclaimed space: 6.61GB」，英文不能直接弹给用户
+    const tail = /Total reclaimed space:(.*)/i.exec(out)?.[1] ?? ''
+    const bytes = parseDockerSize(tail)
+    const what: Record<string, string> = {
+      container: '已停止的容器',
+      image: '未使用的镜像',
+      volume: '未使用的卷',
+      builder: '构建缓存'
+    }
+    if (bytes === null) ElMessage.success('清理完成')
+    else if (bytes < 1) {
+      ElMessage.info(target === 'all' ? '没有可清理的内容' : `没有${what[target]}需要清理`)
+    } else ElMessage.success(`清理完成，释放 ${humanSize(bytes)}`)
     await loadAll(true)
   } catch (err) {
     ElMessage.error(cleanError(err))
@@ -1158,8 +1396,8 @@ function reload() {
         <div class="di-icon"><el-icon><Box /></el-icon></div>
         <h3>这台服务器还没有安装 Docker</h3>
         <p class="di-sub">
-          内置 Docker 27.5.1 与 Compose v2.39.4 离线包，上传后自动装好并交给 systemd 托管，
-          <b>服务器不需要连外网</b>。
+          安装包已内置，覆盖 x86_64 / aarch64 / ARM 32 位 / ppc64le / s390x / riscv64，
+          上传后自动装好并注册开机自启，<b>服务器不需要连外网</b>。
         </p>
         <div class="di-facts">
           <span>离线包直传</span>
@@ -1194,16 +1432,44 @@ function reload() {
       <span v-if="pausedCount" class="chip warn">{{ pausedCount }} 暂停</span>
       <span class="chip off">{{ stoppedCount }} 停止</span>
       <span class="chip">{{ images.length || overview?.info.images || 0 }} 镜像</span>
-      <span v-if="totalReclaimable" class="chip reclaim">可回收 {{ totalReclaimable }}</span>
+      <el-tooltip
+        v-if="totalReclaimable"
+        placement="bottom-start"
+        :show-after="150"
+        popper-class="reclaim-tip"
+      >
+        <template #content>
+          <div class="rt-t">「可回收」是什么</div>
+          <p class="rt-p">已经没有任何容器在用、但仍占着磁盘的数据。清理它们不影响正在运行的服务。</p>
+          <ul class="rt-list">
+            <li v-for="r in reclaimRows" :key="r.label">
+              <span>{{ r.label }}</span><b>{{ r.size }}</b>
+            </li>
+          </ul>
+          <p class="rt-p">回收方式：点下面「资源占用与可回收」里的清理按钮，或「一键清理」。</p>
+          <p class="rt-p dim">
+            一键清理只含停止的容器 + 未使用镜像 + 构建缓存，<b>不含卷</b>；镜像那栏按共享层估算，实际释放量可能小于显示值。
+          </p>
+        </template>
+        <span class="chip reclaim">
+          可回收 {{ totalReclaimable }}
+          <el-icon class="hint"><QuestionFilled /></el-icon>
+        </span>
+      </el-tooltip>
       <div class="grow" />
       <span v-if="loadedAt" class="stamp">{{ new Date(loadedAt).toLocaleTimeString('zh-CN') }}</span>
       <el-tooltip :content="autoRefresh ? '关闭自动刷新（5 秒）' : '开启自动刷新（5 秒）'" :show-after="400">
-        <button class="icon-btn" :class="{ off: !autoRefresh }" @click="autoRefresh = !autoRefresh">
+        <button
+          class="icon-btn"
+          :class="{ off: !autoRefresh }"
+          :aria-label="autoRefresh ? '关闭自动刷新' : '开启自动刷新'"
+          @click="autoRefresh = !autoRefresh"
+        >
           <el-icon><Loading v-if="autoRefresh" /><VideoPause v-else /></el-icon>
         </button>
       </el-tooltip>
       <el-tooltip content="刷新" :show-after="400">
-        <button class="icon-btn" :disabled="loading" @click="reload">
+        <button class="icon-btn" aria-label="刷新" :disabled="loading" @click="reload">
           <el-icon :class="{ spin: loading }"><Refresh /></el-icon>
         </button>
       </el-tooltip>
@@ -1386,7 +1652,7 @@ function reload() {
           <span class="c-age">{{ img.created }}</span>
           <span class="c-act">
             <el-tooltip
-              :content="imageExporting(`${img.repository}:${img.tag}`) ? '导出中，可继续并行导出' : '导出镜像（docker save）'"
+              :content="imageExporting(`${img.repository}:${img.tag}`) ? '导出中，可继续并行导出' : '导出镜像（可拿到别的机器导入）'"
               :show-after="400"
             >
               <button
@@ -1506,10 +1772,18 @@ function reload() {
               <span class="df-num">总数</span>
               <span class="df-num">活跃</span>
               <span class="df-size">大小</span>
-              <span class="df-size">可回收</span>
+              <el-tooltip
+                placement="top"
+                :show-after="150"
+                content="已经没有任何容器在用、可以清理掉的部分。点下方按钮回收。"
+              >
+                <span class="df-size df-help">
+                  可回收<el-icon class="hint"><QuestionFilled /></el-icon>
+                </span>
+              </el-tooltip>
             </div>
             <div v-for="row in overview?.df ?? []" :key="row.type" class="df-row">
-              <span class="df-type">{{ row.type }}</span>
+              <span class="df-type">{{ dfLabel(row.type) }}</span>
               <span class="df-num">{{ row.total }}</span>
               <span class="df-num">{{ row.active }}</span>
               <span class="df-size mono">{{ row.size }}</span>
@@ -1520,7 +1794,7 @@ function reload() {
                 清理停止的容器
               </el-button>
               <el-button size="small" :loading="busy === 'prune-image'" @click="prune('image')">
-                清理悬空镜像
+                清理未用镜像
               </el-button>
               <el-button size="small" :loading="busy === 'prune-builder'" @click="prune('builder')">
                 清理构建缓存
@@ -1535,14 +1809,129 @@ function reload() {
           </section>
 
           <section class="block wide">
-            <h4><el-icon><Grid /></el-icon>Compose 项目</h4>
-            <div v-if="!compose.length" class="empty small">
-              没有检测到运行中的 compose 项目
+            <div class="sec-head">
+              <h4><el-icon><Grid /></el-icon>Compose 项目</h4>
+              <el-button
+                class="cmp-import-btn"
+                size="small"
+                :icon="Upload"
+                :disabled="!sessionId()"
+                @click="importCompose"
+              >
+                导入项目
+              </el-button>
             </div>
-            <div v-for="p in compose" :key="p.name" class="compose-row">
-              <span class="nm mono">{{ p.name }}</span>
-              <span class="pill" :class="p.status.includes('running') ? 'on' : 'off'">{{ p.status }}</span>
-              <span class="path mono truncate" :title="p.configFiles">{{ p.configFiles }}</span>
+            <div v-if="!compose.length" class="empty small">
+              没有检测到运行中的 compose 项目，点右上角「导入项目」可把之前导出的项目包一键恢复
+            </div>
+            <div v-for="p in compose" :key="p.name" class="cmp-wrap">
+              <div class="compose-row">
+                <el-tooltip
+                  :content="composeOpen === p.name ? '收起服务' : '展开看每个服务的状态与日志'"
+                  placement="top"
+                  :show-after="400"
+                >
+                  <button
+                    class="cmp-caret"
+                    :class="{ open: composeOpen === p.name }"
+                    :aria-label="composeOpen === p.name ? '收起服务' : '展开服务'"
+                    @click="toggleCompose(p)"
+                  >
+                    <el-icon><ArrowRight /></el-icon>
+                  </button>
+                </el-tooltip>
+                <span class="nm mono">{{ p.name }}</span>
+                <span class="pill" :class="p.status.includes('running') ? 'on' : 'off'">
+                  {{ composeStatus(p.status) }}
+                </span>
+                <span class="path mono truncate" :title="p.configFiles">{{ p.configFiles }}</span>
+                <span class="cmp-ops">
+                  <el-icon v-if="busy === `compose-${p.name}`" class="spin"><Loading /></el-icon>
+                  <template v-else>
+                    <el-tooltip
+                      :content="
+                        p.status.includes('running')
+                          ? '重启项目（restart）'
+                          : '启动项目（up -d）'
+                      "
+                      :show-after="400"
+                    >
+                      <button
+                        class="op"
+                        :disabled="!!busy"
+                        @click="composeAct(p, p.status.includes('running') ? 'restart' : 'up')"
+                      >
+                        <OpIcon :name="p.status.includes('running') ? 'restart' : 'start'" />
+                      </button>
+                    </el-tooltip>
+                    <el-tooltip content="拉取项目用到的镜像（pull）" :show-after="400">
+                      <button class="op" :disabled="!!busy" @click="composeAct(p, 'pull')">
+                        <OpIcon name="pull" />
+                      </button>
+                    </el-tooltip>
+                    <el-tooltip content="停止并移除容器与项目网络（down）" :show-after="400">
+                      <button class="op del" :disabled="!!busy" @click="composeAct(p, 'down')">
+                        <OpIcon name="remove" />
+                      </button>
+                    </el-tooltip>
+                    <el-tooltip
+                      :content="
+                        composeExporting.includes(p.name)
+                          ? '正在后台导出 · 进度见底部「传输」面板'
+                          : '导出这个项目（可选是否带上镜像）'
+                      "
+                      :show-after="400"
+                    >
+                      <button class="op cmp-export" @click="openComposeExport(p)">
+                        <el-icon><Download /></el-icon>
+                      </button>
+                    </el-tooltip>
+                  </template>
+                </span>
+              </div>
+
+              <!-- 展开：单个服务的状态与日志 -->
+              <div v-if="composeOpen === p.name" class="cmp-svcs">
+                <div v-if="composeSvcsLoading === p.name" class="cmp-svc-empty">
+                  <el-icon class="spin"><Loading /></el-icon>
+                  正在读取服务…
+                </div>
+                <div v-else-if="!(composeSvcs[p.name]?.length)" class="cmp-svc-empty">
+                  这个项目下没有找到容器（已经 down 掉了？）
+                </div>
+                <div v-for="c in composeSvcs[p.name] ?? []" :key="c.id" class="csvc">
+                  <span class="csvc-nm mono truncate" :title="c.name">
+                    {{ composeServiceName(c) }}
+                  </span>
+                  <span class="pill" :class="c.state === 'running' ? 'on' : 'off'">
+                    {{ c.state === 'running' ? '运行中' : c.state || '未知' }}
+                  </span>
+                  <span class="csvc-meta mono truncate" :title="c.image">{{ c.image }}</span>
+                  <span class="csvc-meta port mono truncate" :title="c.ports">{{ c.ports || '—' }}</span>
+                  <span class="csvc-ops">
+                    <el-tooltip content="日志" :show-after="400">
+                      <button class="op" @click="openLogs(c)"><OpIcon name="logs" /></button>
+                    </el-tooltip>
+                    <el-tooltip
+                      :content="c.state === 'running' ? '重启' : '启动'"
+                      :show-after="400"
+                    >
+                      <button
+                        class="op"
+                        :disabled="busy === c.id"
+                        @click="composeSvcAct(c, c.state === 'running' ? 'restart' : 'start')"
+                      >
+                        <OpIcon :name="c.state === 'running' ? 'restart' : 'start'" />
+                      </button>
+                    </el-tooltip>
+                    <el-tooltip v-if="c.state === 'running'" content="停止" :show-after="400">
+                      <button class="op" :disabled="busy === c.id" @click="composeSvcAct(c, 'stop')">
+                        <OpIcon name="stop" />
+                      </button>
+                    </el-tooltip>
+                  </span>
+                </div>
+              </div>
             </div>
           </section>
         </div>
@@ -1585,11 +1974,21 @@ function reload() {
           placeholder="搜索日志，回车跳下一条（Ctrl+F）"
           clearable
         />
-        <span class="mono hit-count">
-          {{ logQuery.trim() ? (logHits.length ? `${logHitIndex + 1}/${logHits.length}` : '无匹配') : '' }}
+        <span v-if="logQuery.trim()" class="mono hit-count">
+          {{ logHits.length ? `${logHitIndex + 1}/${logHits.length}` : '无匹配' }}
         </span>
-        <button class="hit-nav" title="上一条（Shift+Enter）" :disabled="!logHits.length" @click="gotoHit(-1)">↑</button>
-        <button class="hit-nav" title="下一条（Enter）" :disabled="!logHits.length" @click="gotoHit(1)">↓</button>
+        <!-- 图标按钮和概览工具条同一套（.icon-btn）：无边框、悬停才出底色。
+             以前这里是自己写的 24px 描边小方块 + 文字箭头，和全局按钮不是一路 -->
+        <el-tooltip content="上一条（Shift+Enter）" placement="bottom" :show-after="400">
+          <button class="icon-btn" aria-label="上一条" :disabled="!logHits.length" @click="gotoHit(-1)">
+            <el-icon><ArrowUp /></el-icon>
+          </button>
+        </el-tooltip>
+        <el-tooltip content="下一条（Enter）" placement="bottom" :show-after="400">
+          <button class="icon-btn" aria-label="下一条" :disabled="!logHits.length" @click="gotoHit(1)">
+            <el-icon><ArrowDown /></el-icon>
+          </button>
+        </el-tooltip>
       </div>
       <div class="log-wrap">
         <pre v-if="!logQuery.trim()" class="log-body mono" @scroll="onLogScroll">{{ logText || '（没有输出）' }}</pre>
@@ -1635,6 +2034,19 @@ function reload() {
       v-model="installVisible"
       :session-id="sessionId()"
       @changed="reload"
+    />
+    <ComposeExportDialog
+      v-model="composeExportVisible"
+      :session-id="sessionId()"
+      :project="composeExportTarget"
+      @export-start="composeExporting.push($event)"
+      @export-end="composeExporting = composeExporting.filter((n) => n !== $event)"
+    />
+    <ComposeImportDialog
+      v-model="composeImportVisible"
+      :session-id="sessionId()"
+      :local-path="composeImportPath"
+      @imported="reload"
     />
   </div>
 </template>
@@ -1782,6 +2194,7 @@ function reload() {
 .chip.reclaim {
   color: #fbbf24;
   border-color: rgba(251, 191, 36, 0.3);
+  cursor: help;
 }
 
 .grow {
@@ -1807,9 +2220,15 @@ function reload() {
   font-size: var(--icon-md);
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-1);
+}
+
+/* 日志搜索的上下条：没有匹配时按钮要"看得出不能点"，但不能淡到像坏掉 */
+.icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .icon-btn.off {
@@ -2275,6 +2694,20 @@ function reload() {
   color: var(--accent);
 }
 
+/* 区块标题 + 右侧操作（Compose 的「导入项目」）：h4 自带下边距，这里收回来 */
+.sec-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.sec-head h4 {
+  margin: 0;
+}
+.sec-head .cmp-import-btn {
+  margin-left: auto;
+}
+
 .kv {
   display: flex;
   gap: 12px;
@@ -2374,6 +2807,29 @@ function reload() {
   color: var(--text-2);
 }
 
+/* 表头「可回收」的问号：跟着文字走，别单独占一列 */
+.df-help {
+  cursor: help;
+}
+
+/* 问号提示：小、灰、hover 才提亮，平时不抢视觉 */
+.hint {
+  margin-left: 3px;
+  font-size: 11px;
+  opacity: 0.55;
+  cursor: help;
+  vertical-align: -1px;
+  transition: opacity 0.15s;
+}
+
+.hint:hover {
+  opacity: 1;
+}
+
+.chip .hint {
+  margin-left: 0;
+}
+
 .reclaim {
   color: #fbbf24;
 }
@@ -2423,6 +2879,102 @@ function reload() {
   min-width: 0;
   color: var(--text-3);
   font-size: 11px;
+}
+
+/* ---------- Compose：展开箭头 / 项目操作 / 服务列表 ---------- */
+
+/* 默认朝右，展开后转 90°。做成按钮而不是图标：整行只有这一处能点开 */
+.cmp-caret {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  transition: transform 0.15s ease, color 0.12s, background 0.12s;
+}
+
+.cmp-caret .el-icon {
+  font-size: 12px;
+}
+
+.cmp-caret:hover {
+  color: var(--text-1);
+  background: var(--bg-panel-2);
+}
+
+.cmp-caret.open {
+  transform: rotate(90deg);
+}
+
+.cmp-ops {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+/* 展开区：左侧缩进对齐项目名（箭头 18 + gap 10），底色沉一层和父行分开 */
+.cmp-svcs {
+  margin: 0 0 6px;
+  padding: 4px 8px 4px 28px;
+  border-radius: 6px;
+  background: var(--bg-panel-2);
+}
+
+.cmp-svc-empty {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 2px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.csvc {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+  font-size: 12px;
+  border-bottom: 1px dashed color-mix(in srgb, var(--border-soft) 60%, transparent);
+}
+
+.csvc:last-child {
+  border-bottom: 0;
+}
+
+/* 服务名固定宽：web / db / nginx 这类名字长短差很多，不定宽状态列会跳。
+ * 长项目名（landrevive-tomcat-1 这种）在这里只露前段，完整名字在 title 里 */
+/* 服务名优先拿剩余宽度：compose 的服务名常常就是项目名（landrevive-tomcat-1 这种），
+ * 定死 140px 会一路截断；镜像名退居次要，各给一个上限 */
+.csvc-nm {
+  flex: 1 1 150px;
+  min-width: 90px;
+  color: var(--text-1);
+}
+
+.csvc-meta {
+  flex: 0 1 210px;
+  min-width: 0;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.csvc-meta.port {
+  flex: 0 1 200px;
+}
+
+.csvc-ops {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 /* 日志 / 详情 */
@@ -2491,41 +3043,23 @@ function reload() {
   }
 }
 
+/* 搜索行和上面的工具栏左对齐：工具栏没有左右内边距，这里也不能有，
+   否则输入框会缩进 12px，和「100 行」那一排错开（截图里就是这么歪的） */
 .log-search {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 12px 6px;
+  gap: 6px;
+  padding: 8px 0 6px;
   color: var(--text-3);
 }
 .log-search .search-input {
   width: 280px;
 }
 .log-search .hit-count {
-  min-width: 56px;
+  min-width: 44px;
   color: var(--text-3);
   font-size: 11px;
   text-align: right;
-}
-.hit-nav {
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid var(--border-soft);
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-2);
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-}
-.hit-nav:hover:not(:disabled) {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.hit-nav:disabled {
-  opacity: 0.4;
-  cursor: default;
 }
 
 .log-wrap {
@@ -2650,5 +3184,52 @@ function reload() {
   background: var(--bg-base);
   font-size: 11px;
   color: var(--text-2);
+}
+</style>
+
+<style>
+/*
+ * tooltip 会被 teleport 到 body，scoped 样式够不着，所以单独一段全局样式。
+ * 选择器都挂在 popper-class 下面，不会污染别处。
+ */
+.reclaim-tip.el-popper {
+  max-width: 330px;
+  line-height: 1.65;
+}
+
+.reclaim-tip .rt-t {
+  margin-bottom: 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.reclaim-tip .rt-p {
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+
+.reclaim-tip .rt-p.dim {
+  opacity: 0.72;
+}
+
+.reclaim-tip .rt-list {
+  margin: 6px 0 0;
+  padding: 5px 8px;
+  list-style: none;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.reclaim-tip .rt-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 1px 0;
+  font-size: 12px;
+}
+
+.reclaim-tip .rt-list b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 </style>

@@ -12,16 +12,23 @@
  * 用法（**默认不跑全量**，必须指名本次改动对应的组）：
  *   npm run verify -- local           # 只跑本次动到的那一组
  *   npm run verify -- local bar       # 动了几处就跑几组
+ *   npm run verify -- docker:compose  # 组内分段：只跑 docker 这一组的 compose 段
+ *   npm run verify -- docker:logs,image
  *   npm run verify -- --core          # 全部核心组（发版前才用，慢）
  *   npm run verify -- --layout        # 布局/视觉那批（foot menu jump transfer clip tabs quick monitor sys）
  *   npm run verify -- --all           # 全跑
  *   npm run verify -- -b              # 先 build 再跑
  *   npm run verify -- -v              # 逐条打印断言（默认只吐失败行）
- *   npm run verify -- --list          # 看看有哪些组
+ *   npm run verify -- --list          # 看看有哪些组、每组能切成哪几段
  *
  * 为什么去掉"裸跑就全量"：一组 ~10s，全量十来组就两三分钟。
  * 改一处 CSS 把 22 个组全跑一遍，除了让输出变长、把真正的失败埋掉，没有收益。
  * 只跑本次改动对应的组，失败才是信号。
+ *
+ * 为什么还要"组内分段"：docker 这类大模块一个组里塞了安装预检、容器、日志、
+ * 镜像、概览、仓库配置、Compose 导出等 88 项，改一处 Compose 导出却要连真机把
+ * 日志弹窗也点一遍（40 多秒的等待全花在无关功能上）。有了分段就只跑那一段，
+ * 依赖的上一段（如 logs 需要容器列表）由主进程的 PART_NEEDS 自动带出来。
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -76,7 +83,30 @@ const LAYOUT = [
   'services',
   'tunnel'
 ]
-const ALL = [...CORE, ...LAYOUT]
+/** 需要真机 / 真实数据的组：只有全量回归才跑，平时别顺手带上 */
+const EXTRA = ['docker', 'files', 'metrics']
+const ALL = [...CORE, ...LAYOUT, ...EXTRA]
+
+/**
+ * 组内分段：一个模式的断言按功能切成几段，改一处只跑那一段。
+ * 名字必须与 electron/main.ts 里的 KNOWN_PARTS 一致 —— 对不上时主进程会直接
+ * 打一条 FAIL（未知分段），不会静默跑 0 项。
+ */
+const PARTS = {
+  docker: [
+    'install',
+    'compose',
+    'registry',
+    'logs',
+    'image',
+    'engine',
+    'container',
+    'overview',
+    'network',
+    'volume',
+    'exec'
+  ]
+}
 
 const argv = process.argv.slice(2)
 const flags = argv.filter((a) => a.startsWith('-'))
@@ -86,19 +116,49 @@ const named = argv
   .split(',')
   .filter(Boolean)
 
-let groups = named
-if (flags.includes('--all')) groups = ALL
-else if (flags.includes('--core')) groups = CORE
-else if (flags.includes('--layout')) groups = named.length ? named : LAYOUT
+/**
+ * `docker:logs,image` → { mode: 'docker', parts: ['logs', 'image'] }
+ * 分段只在支持的组里有效：写错组名 / 段名直接报错退出，绝不"跑了 0 项还显示 ✓"。
+ */
+const parseSpec = (spec) => {
+  const i = spec.indexOf(':')
+  if (i < 0) return { mode: spec, parts: [] }
+  const mode = spec.slice(0, i)
+  const parts = spec.slice(i + 1).split(',').filter(Boolean)
+  if (!PARTS[mode]) {
+    console.error(`✗ ${mode} 这一组还没有分段，去掉 “:” 直接跑整组：pnpm verify -- ${mode}`)
+    process.exit(1)
+  }
+  const bad = parts.filter((p) => !PARTS[mode].includes(p))
+  if (!parts.length || bad.length) {
+    console.error(`✗ ${mode} 没有这些分段：${(bad.length ? bad : ['(空)']).join(', ')}`)
+    console.error(`  可用：${PARTS[mode].join(' / ')}`)
+    process.exit(1)
+  }
+  return { mode, parts }
+}
+
+let specs = named
+if (flags.includes('--all')) specs = ALL
+else if (flags.includes('--core')) specs = CORE
+else if (flags.includes('--layout')) specs = named.length ? named : LAYOUT
+
+const targets = specs.map((s) => (typeof s === 'string' ? parseSpec(s) : s))
+/** docker:logs,image 这样显示，汇总时一眼看出跑了什么 */
+const labelOf = (t) => (t.parts.length ? `${t.mode}:${t.parts.join(',')}` : t.mode)
 
 if (flags.includes('--list')) {
   console.log('core  :', CORE.join(' '))
   console.log('layout:', LAYOUT.join(' '))
+  console.log('extra :', EXTRA.join(' '))
+  for (const [mode, parts] of Object.entries(PARTS)) {
+    console.log(`  ${mode} 分段: ${parts.join(' / ')}`)
+  }
   process.exit(0)
 }
 
 // 裸跑不再默认全量：只跑本次改动对应的组，这是纪律不是省事
-if (!groups.length) {
+if (!targets.length) {
   console.error('✗ 没指定要跑哪组。只跑本次改动涉及的那一组就行，不要全量回归。')
   console.error('  例：pnpm verify -- local       （改了本地终端）')
   console.error('      pnpm verify -- quick bar   （改了两处就写两组）')
@@ -120,10 +180,15 @@ function runBuild() {
   }
 }
 
-function runOne(mode) {
+function runOne(target) {
+  const { mode, parts } = target
+  const label = labelOf(target)
   return new Promise((resolve) => {
     const started = Date.now()
     const env = { ...process.env, THSHELL_SMOKE: mode }
+    // 组内分段：只跑这几段，其余段主进程直接跳过（不进命令、不点界面）
+    if (parts.length) env.THSHELL_SMOKE_PARTS = parts.join(',')
+    else delete env.THSHELL_SMOKE_PARTS
     // 有它在 Electron 会退化成纯 Node 进程，窗口都起不来
     delete env.ELECTRON_RUN_AS_NODE
 
@@ -164,7 +229,7 @@ function runOne(mode) {
         .split('\n')
         .map((s) => s.trim())
         .filter((s) => s.startsWith('[smoke]') && !/^\[smoke\]\s*(PASS|FAIL|MISS|SKIP)/.test(s))
-      resolve({ mode, pass, fail: fail + miss, verdict: tails.pop() || '', out, ms: Date.now() - started, code })
+      resolve({ label, pass, fail: fail + miss, verdict: tails.pop() || '', out, ms: Date.now() - started, code })
     })
   })
 }
@@ -180,17 +245,17 @@ function killStray() {
   return new Promise((r) => setTimeout(r, 2500))
 }
 
-console.log(`▶ 跑 ${groups.length} 组：${groups.join(' ')}\n`)
-for (const mode of groups) {
-  process.stdout.write(`▶ ${mode} … `)
-  let r = await runOne(mode)
+console.log(`▶ 跑 ${targets.length} 组：${targets.map(labelOf).join(' ')}\n`)
+for (const target of targets) {
+  process.stdout.write(`▶ ${labelOf(target)} … `)
+  let r = await runOne(target)
   let silent = !/\[smoke\]/.test(r.out)
   if (silent) {
     // 单实例锁的竞态：上一组的 Electron 还没退干净，这一组起来就被顶掉、一条都不打印。
     // 清掉残留进程重跑一次 —— 真失败会打印 FAIL 行，不会被这个重试掩盖
     await killStray()
     process.stdout.write('（重试）… ')
-    r = await runOne(mode)
+    r = await runOne(target)
     silent = !/\[smoke\]/.test(r.out)
   }
   results.push(r)
@@ -206,7 +271,7 @@ const bad = results.filter((r) => r.fail > 0 || !/\[smoke\]/.test(r.out))
 console.log('\n──────── 汇总 ────────')
 for (const r of results) {
   const mark = r.fail > 0 ? '✗' : /\[smoke\]/.test(r.out) ? '✓' : '?'
-  console.log(`${mark} ${r.mode.padEnd(9)} ${(r.verdict || '无结果').replace(/^\[smoke\]\s*/, '')}`)
+  console.log(`${mark} ${r.label.padEnd(16)} ${(r.verdict || '无结果').replace(/^\[smoke\]\s*/, '')}`)
 }
 const totalSec = ((Date.now() - t0) / 1000).toFixed(1)
 console.log(`──────── ${results.length} 组，${bad.length ? bad.length + ' 组有问题' : '全部通过'}，${totalSec}s ────────`)

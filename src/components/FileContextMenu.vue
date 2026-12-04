@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, ref, watch, type Component } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch, type Component } from 'vue'
 import {
   CopyDocument,
   Delete,
@@ -11,6 +11,7 @@ import {
   FolderAdd,
   FolderOpened,
   InfoFilled,
+  Lock,
   Monitor,
   Refresh,
   Scissor,
@@ -44,6 +45,7 @@ const ICONS: Record<string, Component> = {
   reveal: FolderOpened,
   terminal: Monitor,
   info: InfoFilled,
+  lock: Lock,
   rename: EditPen,
   delete: Delete,
   refresh: Refresh
@@ -57,6 +59,28 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (e: 'pick', key: string): void; (e: 'close'): void }>()
+
+/**
+ * 分隔线只在"确实隔开了两项"时才有意义。
+ *
+ * 之前直接把 items 铺出去，于是只有一项的菜单（比如传输记录里的上传记录，只给「删除记录」）
+ * 如果调用方拼了个前置 'sep'，菜单顶上就会凭空多一条横线 —— 上面什么都没有，
+ * 看着像菜单缺了一块或者渲染坏了。这里统一兜底：去掉开头/结尾的分隔线，连续两条并成一条。
+ */
+const rows = computed<MenuItem[]>(() => {
+  const out: MenuItem[] = []
+  for (const item of props.items) {
+    if (item.key === 'sep') {
+      if (!out.length) continue
+      if (out[out.length - 1].key === 'sep') continue
+      out.push(item)
+      continue
+    }
+    out.push(item)
+  }
+  while (out.length && out[out.length - 1].key === 'sep') out.pop()
+  return out
+})
 
 const root = ref<HTMLElement | null>(null)
 const left = ref(props.x)
@@ -141,7 +165,7 @@ onBeforeUnmount(unbind)
       :style="{ left: left + 'px', top: top + 'px' }"
       @contextmenu.prevent
     >
-      <template v-for="item in items" :key="item.key">
+      <template v-for="item in rows" :key="item.key">
         <div v-if="item.key === 'sep'" class="ctx-sep" />
         <div
           v-else

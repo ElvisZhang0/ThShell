@@ -337,20 +337,24 @@ onBeforeUnmount(() => {
       <span class="pdf-name mono truncate" :title="filename">{{ filename }}</span>
       <span class="pdf-pages mono">{{ pageCount ? `${pageCount} 页` : '' }}</span>
       <span class="pdf-gap" />
-      <button class="pdf-btn" title="缩小" :disabled="scale <= 0.4" @click="zoomBy(-0.15)">
-        <el-icon><ZoomOut /></el-icon>
-      </button>
+      <el-tooltip content="缩小" placement="bottom" :show-after="400">
+        <button class="pdf-btn" :disabled="scale <= 0.4" @click="zoomBy(-0.15)">
+          <el-icon><ZoomOut /></el-icon>
+        </button>
+      </el-tooltip>
       <span class="pdf-scale mono">{{ Math.round(scale * 100) }}%</span>
-      <button class="pdf-btn" title="放大" :disabled="scale >= 2.5" @click="zoomBy(0.15)">
-        <el-icon><ZoomIn /></el-icon>
-      </button>
-      <button class="pdf-btn wide" title="缩放到适合栏宽" @click="fitWidth">适应宽度</button>
+      <el-tooltip content="放大" placement="bottom" :show-after="400">
+        <button class="pdf-btn" :disabled="scale >= 2.5" @click="zoomBy(0.15)">
+          <el-icon><ZoomIn /></el-icon>
+        </button>
+      </el-tooltip>
+      <button class="pdf-btn wide" @click="fitWidth">适应宽度</button>
     </div>
 
     <div ref="wrap" class="pdf-scroll">
       <div v-if="loading" class="pdf-tip">
         <el-icon class="is-loading"><Loading /></el-icon>
-        正在解析 {{ filename }}…
+        正在打开 {{ filename }}…
       </div>
 
       <el-alert

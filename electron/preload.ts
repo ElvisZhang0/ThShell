@@ -2,6 +2,7 @@ import { clipboard, contextBridge, ipcRenderer, type IpcRendererEvent } from 'el
 import type {
   AppConfig,
   ConfigResult,
+  DockerComposeImportStep,
   DockerDataRootRequest,
   DockerDataRootStep,
   DockerInstallStep,
@@ -62,6 +63,10 @@ const api: ThShellApi = {
       ipcRenderer.invoke('ssh:procs', sessionId),
     killProc: (sessionId: string, pid: number, force: boolean): Promise<string> =>
       ipcRenderer.invoke('ssh:proc-kill', sessionId, pid, force),
+    sudoState: (sessionId: string): Promise<{ isRoot: boolean; granted: boolean }> =>
+      ipcRenderer.invoke('ssh:sudo-state', sessionId),
+    grantSudo: (sessionId: string, password: string): Promise<{ ok: boolean; message: string }> =>
+      ipcRenderer.invoke('ssh:sudo-grant', sessionId, password),
     onData: (cb) => subscribe<{ sessionId: string; data: string }>('ssh:data', cb),
     onState: (cb) => subscribe<SessionState>('ssh:state', cb)
   },
@@ -118,6 +123,11 @@ const api: ThShellApi = {
       ipcRenderer.invoke('sftp:writeFile', sessionId, remotePath, content, encoding, bom),
     canWrite: (sessionId: string, remotePath: string) =>
       ipcRenderer.invoke('sftp:canWrite', sessionId, remotePath),
+    permInfo: (sessionId: string, remotePath: string) =>
+      ipcRenderer.invoke('sftp:perm-info', sessionId, remotePath),
+    permApply: (sessionId: string, req: unknown) =>
+      ipcRenderer.invoke('sftp:perm-apply', sessionId, req),
+    ids: (sessionId: string) => ipcRenderer.invoke('sftp:ids', sessionId),
     paste: (sessionId, srcPaths, destDir, mode) =>
       ipcRenderer.invoke('remote:paste', sessionId, srcPaths, destDir, mode),
     onProgress: (cb) => subscribe<TransferProgress>('sftp:progress', cb)
@@ -242,6 +252,18 @@ const api: ThShellApi = {
     removeVolume: (sessionId: string, name: string) =>
       ipcRenderer.invoke('docker:remove-volume', sessionId, name),
     compose: (sessionId: string) => ipcRenderer.invoke('docker:compose', sessionId),
+    composeInfo: (sessionId: string, name: string, configFiles: string) =>
+      ipcRenderer.invoke('docker:compose-info', sessionId, name, configFiles),
+    composeExport: (sessionId: string, req: unknown, localPath: string) =>
+      ipcRenderer.invoke('docker:compose-export', sessionId, req, localPath),
+    composeImport: (sessionId: string, req: unknown) =>
+      ipcRenderer.invoke('docker:compose-import', sessionId, req),
+    onComposeImportStep: (cb) =>
+      subscribe<DockerComposeImportStep>('docker:compose-import-step', cb),
+    composeAction: (sessionId: string, req: unknown) =>
+      ipcRenderer.invoke('docker:compose-action', sessionId, req),
+    composeServices: (sessionId: string, project: string) =>
+      ipcRenderer.invoke('docker:compose-services', sessionId, project),
     prune: (sessionId: string, target: 'container' | 'image' | 'volume' | 'builder' | 'all') =>
       ipcRenderer.invoke('docker:prune', sessionId, target)
   }

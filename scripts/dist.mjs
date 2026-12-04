@@ -189,21 +189,47 @@ run(process.execPath, ['scripts/build.mjs'])
 
 // 内置 Docker 离线包不在 git 里。缺了就停在这里 —— 让它打出一个"界面有按钮、
 // 点下去提示内置包缺失"的包，比直接报错更难查。
+//
+// 只强制要求 manifest.default 里那几个架构（x86_64 / aarch64 / armv7l）：冷门架构
+// （armv6l / ppc64le / s390x / riscv64）每个约 140MB，装不装由本机下没下决定，
+// 全带上安装包会从 440MB 涨到 1GB 左右，不该默认发生。
 {
   const binRoot = path.join(root, 'resources', 'docker-bin')
-  const need = [
-    'x64/docker.tgz',
-    'x64/docker-compose',
-    'arm64/docker.tgz',
-    'arm64/docker-compose',
-    'armhf/docker.tgz',
-    'armhf/docker-compose'
-  ]
-  const missing = need.filter((rel) => !fs.existsSync(path.join(binRoot, rel)))
+  const manifestPath = path.join(binRoot, 'manifest.json')
+  if (!fs.existsSync(manifestPath)) {
+    console.error('[dist] 缺 resources/docker-bin/manifest.json')
+    process.exit(1)
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+  const archs = manifest.archs || {}
+  const core = manifest.default || Object.keys(archs)
+  // 一个架构需要的文件由 manifest 决定：compose 为 null 的架构（官方不发）只要引擎
+  const filesOf = (arch) => {
+    const e = archs[arch] || {}
+    return [e.docker ? `${arch}/docker.tgz` : null, e.compose ? `${arch}/docker-compose` : null].filter(Boolean)
+  }
+  const missing = core.flatMap(filesOf).filter((rel) => !fs.existsSync(path.join(binRoot, rel)))
   if (missing.length) {
     console.error(`[dist] 缺 Docker 离线安装包：${missing.join('、')}`)
     console.error('[dist] 先跑 `pnpm fetch:docker-bin` 再打包')
     process.exit(1)
+  }
+  const bundled = Object.keys(archs).filter((a) => fs.existsSync(path.join(binRoot, a, 'docker.tgz')))
+  const extra = bundled.filter((a) => !core.includes(a))
+  let bytes = 0
+  for (const a of bundled) {
+    for (const name of ['docker.tgz', 'docker-compose']) {
+      const f = path.join(binRoot, a, name)
+      if (fs.existsSync(f)) bytes += fs.statSync(f).size
+    }
+  }
+  say(
+    `内置离线包 ${bundled.join(' / ')}，合计 ${(bytes / 1024 / 1024).toFixed(0)}MB` +
+      (extra.length ? `（含额外架构 ${extra.join(' / ')}）` : '')
+  )
+  const skipped = Object.keys(archs).filter((a) => !bundled.includes(a))
+  if (skipped.length) {
+    say(`未下载的架构：${skipped.join(' / ')}（需要时 pnpm fetch:docker-bin --arch ${skipped.join(',')}）`)
   }
 }
 

@@ -12,10 +12,11 @@ import {
 import type { MenuItemConstructorOptions } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
+import zlib from 'node:zlib'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import { ConfigStore } from './modules/config-store'
-import { SshManager } from './modules/ssh-manager'
+import { shWrap, SshManager, withPassword } from './modules/ssh-manager'
 import { LocalShellManager } from './modules/local-shell'
 import { clearMetricsState, collectMetrics } from './modules/metrics'
 import { clearProcState, collectProcesses, killProcess } from './modules/procs'
@@ -27,10 +28,12 @@ import {
   serviceAction,
   serviceLogs
 } from './modules/services'
-import { collectSystemInfo } from './modules/sysinfo'
+import { collectSystemInfo, parseFirewall } from './modules/sysinfo'
 import { applyNetConfig, listUnmountedDisks, mountDisk, readNetConfig } from './modules/syscfg'
 import {
   dockerCompose,
+  dockerComposeAction,
+  dockerComposeServices,
   dockerContainerAction,
   dockerContainerDetail,
   dockerContainerLogs,
@@ -57,11 +60,27 @@ import {
 } from './modules/docker'
 import { registryLogin, registryPush } from './modules/docker-registry'
 import {
+  composeProjectInfo,
+  formatBytes as formatBundleBytes,
+  packComposeBundle,
+  parseComposeConfigFiles,
+  prepareComposeBundle,
+  type ComposeBundlePlan
+} from './modules/compose-export'
+import { detectComposeCli, importComposeProject, resolveTargetDir } from './modules/compose-import'
+import { applyRemotePerm, listRemoteIds, normalizeMode, readRemotePerm } from './modules/remote-perm'
+import {
+  archBundle,
   bundledBinDir,
+  bundledDockerVersion,
   bundleArchDir,
   installDocker,
   normalizeArch,
-  probeInstall
+  normalizeDaemonHosts,
+  probeInstall,
+  serviceDefine,
+  serviceStart,
+  serviceStop
 } from './modules/docker-installer'
 import {
   applyRegistryConfig,
@@ -76,6 +95,7 @@ import {
 } from './modules/docker-config'
 import {
   checkRemoteWritable,
+  createReporter,
   downloadDirectory,
   downloadRemote,
   listRemote,
@@ -107,7 +127,7 @@ import {
   loadTransferLog,
   removeTransfer
 } from './modules/transfer-log'
-import { exportImageStream, importImageStream } from './modules/image-stream'
+import { exportImageStream, importImageStream, inspectImageArchive } from './modules/image-stream'
 import {
   isLocalWritable,
   listLocal,
@@ -834,6 +854,208 @@ function createWindow(): void {
         await wait(600)
         await shot('10-remote-menu.png')
 
+        /* ---------------- 以下补拍本轮新增的功能 ---------------- */
+
+        // 展示页上原有的图全是浅色，这一批也统一成浅色，混进深色会显得像两套产品
+        await js(`document.documentElement.dataset.theme = 'light'`)
+        await wait(900)
+
+        // 11. 权限与属主弹窗。
+        // 上一张 shot() 会让窗口重新聚焦，右键菜单在这中间已经被 closeMenu 收掉了，
+        // 所以这里必须重新右键一次，不能接着用上一张的状态。
+        await js(
+          `(() => {
+            const row = document.querySelectorAll('.fm .panes .pane')[1]?.querySelector('.row')
+            if (!row) return 'no-row'
+            row.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+            const r = row.getBoundingClientRect()
+            row.dispatchEvent(
+              new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 120, clientY: r.top + 12 })
+            )
+            return 'ok'
+          })()`
+        )
+        await wait(600)
+        await js(
+          `[...document.querySelectorAll('.ctx-menu .ctx-item')].find((e) => e.textContent.includes('权限与属主'))?.click()`
+        )
+        await wait(1400)
+        await shot('11-perm-dialog.png')
+        await js(`document.querySelector('.perm-dialog .el-dialog__footer .el-button')?.click()`)
+        await wait(500)
+
+        // 12~13. 概览：Compose 项目（行内启停/拉取/导出 + 展开服务）
+        await seg('容器')
+        await wait(2400)
+        await js(
+          `[...document.querySelectorAll('.dk-sub .seg-btn')].find((b) => b.textContent.includes('概览'))?.click()`
+        )
+        // compose 是登进服务器后才发起的第二拨请求，等到 DOM 里真出现再截
+        for (let i = 0; i < 50; i++) {
+          const ready = (await js(`!!document.querySelector('.compose-row')`)) as boolean
+          if (ready) break
+          await wait(300)
+        }
+        await wait(1500)
+        await shot('12-overview.png')
+
+        // 展开第一个项目的服务列表，并把 Compose 区顶到视口上沿
+        await js(`document.querySelector('.compose-row .cmp-caret')?.click()`)
+        await wait(1600)
+        await js(`(() => {
+          const box = document.querySelector('.dk-body')
+          const t = document.querySelector('.cmp-wrap')
+          if (box && t) box.scrollTop += t.getBoundingClientRect().top - box.getBoundingClientRect().top - 36
+          return 1
+        })()`)
+        await wait(500)
+        await shot('13-compose.png')
+
+        // 14. 系统服务：开机列做成可点胶囊（开机自启 / 手动 / 被依赖）
+        await seg('系统服务')
+        for (let i = 0; i < 40; i++) {
+          const n = (await js(`document.querySelectorAll('.boot-btn').length`)) as number
+          if (n > 0) break
+          await wait(300)
+        }
+        await wait(1200)
+        await shot('14-services-boot.png')
+
+        /*
+         * 17. 悬停提示：确认页头「提权」这类按钮的说明走的是应用内浮层，
+         * 不是浏览器原生的白底灰条。原生 title 要等 1 秒、且不跟深色主题，
+         * 所以这里必须真的把鼠标移上去看 popper 有没有出来。
+         */
+        mainWindow!.webContents.sendInputEvent({ type: 'mouseMove', x: 620, y: 320 })
+        await wait(200)
+        const tipBox = (await js(`(() => {
+          const b = document.querySelector('.pane-ops .sudo-btn')
+          if (!b) return null
+          const r = b.getBoundingClientRect()
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+        })()`)) as { x: number; y: number } | null
+        if (tipBox) {
+          mainWindow!.webContents.sendInputEvent({
+            type: 'mouseMove',
+            x: tipBox.x,
+            y: tipBox.y
+          })
+          // 合成的 mouseMove 要等渲染层空闲才派发 mouseenter，再加 400ms 的 show-after，
+          // 900ms 量过不够；这里给足，免得断言比截图早半拍
+          await wait(1800)
+          const tip = (await js(`(() => {
+            const hit = [...document.querySelectorAll('.el-popper')].find((p) => {
+              const cs = getComputedStyle(p)
+              return cs.display !== 'none' && cs.visibility !== 'hidden' && (p.textContent || '').includes('授权一次')
+            })
+            return hit ? (hit.textContent || '').trim() : ''
+          })()`)) as string
+          console.log(`[shots] 悬停提示 = ${tip || '（没出现）'}`)
+          await shot('17-tooltip.png')
+          mainWindow!.webContents.sendInputEvent({ type: 'mouseMove', x: 620, y: 320 })
+          await wait(300)
+        } else {
+          // root 会话本来就不该有这颗按钮，浮层验证交给 18（纯图标按钮）那张
+          console.log('[shots] 悬停提示 = （root 会话没有提权按钮，见 18-tooltip-icon.png）')
+        }
+
+        // 18. 标题栏只有图标的按钮：同一套浮层，位置得贴在下沿而不是盖住侧栏
+        const gearBox = (await js(`(() => {
+          const b = document.querySelector('.titlebar [aria-label="设置"]')
+          if (!b) return null
+          const r = b.getBoundingClientRect()
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+        })()`)) as { x: number; y: number } | null
+        if (gearBox) {
+          mainWindow!.webContents.sendInputEvent({ type: 'mouseMove', x: gearBox.x, y: gearBox.y })
+          await wait(1800)
+          const gearTip = (await js(`(() => {
+            const hit = [...document.querySelectorAll('.el-popper')].find((p) => {
+              const cs = getComputedStyle(p)
+              return cs.display !== 'none' && cs.visibility !== 'hidden' && (p.textContent || '').includes('设置')
+            })
+            return hit ? (hit.textContent || '').trim() : ''
+          })()`)) as string
+          console.log(`[shots] 图标按钮提示 = ${gearTip || '（没出现）'}`)
+          await shot('18-tooltip-icon.png')
+          mainWindow!.webContents.sendInputEvent({ type: 'mouseMove', x: 620, y: 320 })
+          await wait(300)
+        }
+
+        // 19. 系统页底部：防火墙栏目（四种实现只报实际生效的那层）
+        // 前一步停在容器页，切页偶发被残留浮层吃掉点击 —— 关掉浮层再重试轮次，
+        // 否则截出来是容器页，图还是能存但内容全错
+        await js(
+          `document.querySelector('.el-overlay') && document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`
+        )
+        await wait(400)
+        let fwReady = false
+        for (let round = 0; round < 3 && !fwReady; round++) {
+          await seg('系统')
+          for (let i = 0; i < 20; i++) {
+            fwReady = (await js(
+              `[...document.querySelectorAll('.sys-body h4')].some((h) => h.textContent.includes('系统防火墙'))`
+            )) as boolean
+            if (fwReady) break
+            await wait(300)
+          }
+        }
+        if (!fwReady) console.log('[shots] 19 未能切到系统页，这张图不可用')
+        await wait(1200)
+        await js(`(() => {
+          const box = document.querySelector('.sys-body')
+          if (box) box.scrollTop = box.scrollHeight
+          return 1
+        })()`)
+        await wait(600)
+        await shot('19-firewall.png')
+
+        // 15~16. 导入导向：确认页 + 步骤条。
+        // 这里把文件选择换成固定路径、把导入 IPC 换成"只发步骤事件"的假实现：
+        // 真跑一次要往生产机传包 + docker load，为一张图不值得。
+        ipcMain.removeHandler('dialog:pickFiles')
+        register('dialog:pickFiles', async () => [path.join(os.tmpdir(), 'landrevive-compose.tar.gz')])
+        ipcMain.removeHandler('docker:compose-import')
+        register('docker:compose-import', async (sessionId: string) => {
+          const send = (step: string, message: string) =>
+            mainWindow!.webContents.send('docker:compose-import-step', { sessionId, step, message })
+          send('upload', '上传归档 → /tmp/thshell-compose-4821.tar.gz  42.6 MB')
+          await wait(700)
+          send('unpack', '解包：3 个 compose 文件、1 个镜像包（sha256 一致）')
+          await wait(700)
+          send('files', '还原到 /opt/landrevive-model（docker-compose.yml / .env / MANIFEST）')
+          // 停在第三格：截图要的就是"进行中"，返回一个永不落地的 Promise 最省事
+          await new Promise((r) => setTimeout(r, 120_000))
+          return { ok: true, project: 'landrevive-model', containers: 2, dir: '/opt/landrevive-model' }
+        })
+        await seg('容器')
+        await wait(1800)
+        await js(
+          `[...document.querySelectorAll('.dk-sub .seg-btn')].find((b) => b.textContent.includes('概览'))?.click()`
+        )
+        await wait(2200)
+        await js(`(() => {
+          const box = document.querySelector('.dk-body')
+          const t = document.querySelector('.compose-row')
+          if (box && t) box.scrollTop += t.getBoundingClientRect().top - box.getBoundingClientRect().top - 250
+          return 1
+        })()`)
+        await wait(400)
+        await js(
+          `[...document.querySelectorAll('.sec-head .el-button')].find((b) => b.textContent.includes('导入项目'))?.click()`
+        )
+        await wait(900)
+        await shot('15-compose-import.png')
+        await js(
+          `document.querySelector('.compose-import-dialog .el-dialog__footer .el-button--primary')?.click()`
+        )
+        await wait(2200)
+        await shot('16-compose-import-steps.png')
+        console.log('[shots] 新增功能截图完成')
+        // 给 verify.mjs 一个收尾行：shots 只截图不断言，没有 [smoke] 行它会把「跑完了」
+        // 误判成「静默退出」并重试一遍，白白多花两分钟
+        console.log('[smoke] shots 截图完成')
+
         finish()
         return
       }
@@ -875,6 +1097,73 @@ function createWindow(): void {
        * 没装 docker 的机器上这个页签不该出现，这里也顺便验证一下。
        */
       if (mode === 'docker') {
+        /**
+         * 组内分段：改一处只跑那一段，别再拿整块 88 项当全量回归。
+         *   pnpm verify -- docker:compose      只跑 Compose 导出
+         *   pnpm verify -- docker:logs,image   跑两段
+         *   pnpm verify -- docker              不分段 = 全跑
+         * 前置依赖（容器列表、概览页）由 PART_NEEDS 自动带出来，不用手写一串。
+         * KNOWN_PARTS 必须与 scripts/verify.mjs 里的 PARTS.docker 保持一致。
+         *
+         * 段内代码保持原来的缩进没动：整块重排会让 diff 变成一千多行空白改动，
+         * 真出问题时反而看不出改了哪。边界认 `// ── 分段 x` 与 `} // ── /x` 两行注释。
+         */
+        const KNOWN_PARTS = [
+          'install',
+          'compose',
+          'registry',
+          'logs',
+          'image',
+          'engine',
+          'container',
+          'overview',
+          'network',
+          'volume',
+          'exec'
+        ]
+        const PARTS = (process.env.THSHELL_SMOKE_PARTS || '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        /** 分段 → 它必须先跑的前置分段：选 logs 就自动带上 container + engine */
+        const PART_NEEDS: Record<string, string[]> = {
+          container: ['engine'],
+          logs: ['engine', 'container'],
+          exec: ['engine', 'container'],
+          image: ['engine'],
+          overview: ['engine'],
+          registry: ['engine', 'overview'],
+          network: ['engine'],
+          volume: ['engine']
+        }
+        const on = (name: string): boolean =>
+          !PARTS.length ||
+          PARTS.includes(name) ||
+          Object.entries(PART_NEEDS).some(
+            ([child, needs]) => PARTS.includes(child) && needs.includes(name)
+          )
+        const unknownParts = PARTS.filter((p) => !KNOWN_PARTS.includes(p))
+        if (unknownParts.length) {
+          console.log(
+            `[smoke] FAIL 未知分段 ${unknownParts.join(',')}（可用：${KNOWN_PARTS.join(' / ')}）`
+          )
+          finish()
+          return
+        }
+        if (PARTS.length) {
+          const implied = KNOWN_PARTS.filter((p) => !PARTS.includes(p) && on(p))
+          console.log(`[smoke] 分段：${PARTS.join('+')}（自动带上：${implied.join('+') || '无'}）`)
+        }
+
+        /** 切顶层页签：分段共用，不能放进某个 if 里（否则后面的段拿不到） */
+        const clickSeg = (text: string) =>
+          js(
+            `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('${text}'))?.click()`
+          )
+
+
+        // ── 分段 logs：日志取法：tail / since / 跟随命令（pnpm verify -- docker:logs）
+        if (on('logs')) {
         // 先做不依赖真机的命令构造断言：日志的两种取法（全量 tail / 增量 since）
         const logCmds: string[] = []
         const fakeExec = async (cmd: string) => {
@@ -921,7 +1210,10 @@ function createWindow(): void {
         console.log(
           `[smoke] ${followCap.includes('--tail 5000') ? 'PASS' : 'FAIL'} tail 封顶 5000 ${followCap}`
         )
+        } // ── /logs
 
+        // ── 分段 image：镜像导入导出命令（pnpm verify -- docker:image）
+        if (on('image')) {
         // 镜像导入导出：stdout/stdin 直连，不再落远程 /tmp；仍验镜像名注入防护
         const saveCmd = dockerImageSaveStreamCommand('nginx:1.27')
         const loadCmd = dockerImageLoadStreamCommand()
@@ -947,6 +1239,860 @@ function createWindow(): void {
           `[smoke] ${badSave === 'REJECTED' ? 'PASS' : 'FAIL'} 镜像名注入被拒绝 ${badSave}`
         )
 
+        // Compose 项目导出包和镜像包都是 tar(.gz)，选错了 docker load 只会抛
+        // 「docker-import-xxx/files: no such file or directory」。用真实字节验一次嗅探。
+        {
+          const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'thsa-'))
+          const mkTar = (entries: string[]): Buffer => {
+            const blocks = entries.map((n) => {
+              const h = Buffer.alloc(512)
+              h.write(n, 0, 'utf8')
+              h.write('00000000000\0', 124, 'ascii') // size = 0，纯头块
+              return h
+            })
+            blocks.push(Buffer.alloc(1024))
+            return Buffer.concat(blocks)
+          }
+          const saveTar = mkTar(['manifest.json', 'blobs/sha256/aaa'])
+          const cmpTar = mkTar([
+            './',
+            './MANIFEST.json',
+            './files/docker-compose.yaml',
+            './restore.sh'
+          ])
+          const fImg = path.join(dir, 'img.tar')
+          const fImgGz = path.join(dir, 'img.tar.gz')
+          const fCmpGz = path.join(dir, 'cmp.tar.gz')
+          fs.writeFileSync(fImg, saveTar)
+          fs.writeFileSync(fImgGz, zlib.gzipSync(saveTar))
+          fs.writeFileSync(fCmpGz, zlib.gzipSync(cmpTar))
+          const k = {
+            img: inspectImageArchive(fImg),
+            imgGz: inspectImageArchive(fImgGz),
+            compose: inspectImageArchive(fCmpGz),
+            missing: inspectImageArchive(path.join(dir, 'nope.tar'))
+          }
+          const kindOk =
+            k.img === 'image' && k.imgGz === 'image' && k.compose === 'compose' && k.missing === 'unknown'
+          console.log(
+            `[smoke] ${kindOk ? 'PASS' : 'FAIL'} 识别 Compose 导出包与镜像包 ${JSON.stringify(k)}`
+          )
+          fs.rmSync(dir, { recursive: true, force: true })
+        }
+        } // ── /image
+
+        // ── 分段 install：服务托管（systemd / OpenRC / SysV / 无 init）与预检（pnpm verify -- docker:install）
+        if (on('install')) {
+        /* ---------- 非 systemd 环境：OpenRC / SysV init / 无 init ---------- */
+        const openrcDef = serviceDefine('', 'openrc')
+        const openrcStart = serviceStart('', 'openrc').join('\n')
+        const openrcStop = serviceStop('', 'openrc').join('\n')
+        console.log(
+          `[smoke] ${
+            openrcDef.includes('#!/sbin/openrc-run') &&
+            openrcDef.includes('command_background="yes"') &&
+            openrcDef.includes(`command="/usr/local/bin/dockerd"`) &&
+            openrcDef.includes('/etc/init.d/docker') &&
+            !openrcDef.includes('systemctl')
+              ? 'PASS'
+              : 'FAIL'
+          } OpenRC 服务脚本 ${openrcDef.split('\n').slice(0, 2).join(' | ')}`
+        )
+        console.log(
+          `[smoke] ${
+            openrcStart.includes('rc-update add docker default') &&
+            openrcStart.includes('rc-service docker start') &&
+            openrcStop.includes('rc-update del docker default') &&
+            openrcStop.includes('rc-service docker stop')
+              ? 'PASS'
+              : 'FAIL'
+          } OpenRC 注册自启与启停`
+        )
+
+        const sysvDef = serviceDefine('', 'sysvinit')
+        const sysvStart = serviceStart('', 'sysvinit').join('\n')
+        const sysvStop = serviceStop('', 'sysvinit').join('\n')
+        console.log(
+          `[smoke] ${
+            sysvDef.includes('### BEGIN INIT INFO') &&
+            sysvDef.includes('chmod 0755') &&
+            sysvDef.includes('kill -9') &&
+            sysvDef.includes('/var/run/docker.pid') &&
+            !sysvDef.includes('systemctl')
+              ? 'PASS'
+              : 'FAIL'
+          } SysV init 脚本带 LSB 头与 pidfile`
+        )
+        console.log(
+          `[smoke] ${
+            sysvStart.includes('chkconfig --add docker') &&
+            sysvStart.includes('update-rc.d docker defaults') &&
+            sysvStart.includes('/etc/init.d/docker start') &&
+            sysvStop.includes('chkconfig --del docker') &&
+            sysvStop.includes('update-rc.d -f docker remove')
+              ? 'PASS'
+              : 'FAIL'
+          } SysV 兼顾 chkconfig / update-rc.d`
+        )
+
+        const noneDef = serviceDefine('', 'none')
+        const noneStart = serviceStart('', 'none').join('\n')
+        const noneStop = serviceStop('', 'none').join('\n')
+        console.log(
+          `[smoke] ${
+            !noneDef.includes('/etc/init.d') &&
+            noneStart.includes('nohup /usr/local/bin/dockerd') &&
+            noneStart.includes('</dev/null') &&
+            noneStop.includes('/var/run/docker.pid')
+              ? 'PASS'
+              : 'FAIL'
+          } 无 init 时 nohup 后台直跑`
+        )
+
+        /** 造一段 probeCommand 的输出，验预检不再拿 systemd 当阻断条件 */
+        const probeFixture = (init: string, os: string) => async (cmd: string) => {
+          if (cmd.includes('id -u')) return { code: 0, stdout: '0\n', stderr: '' }
+          if (cmd.includes('@@ARCH@@')) {
+            return {
+              code: 0,
+              stdout: [
+                '@@ARCH@@',
+                'x86_64',
+                '@@KERNEL@@',
+                '5.15.0',
+                '@@OS@@',
+                os,
+                '@@DISK@@',
+                '/dev/sda1 100000000000 5000000000 95000000000 5% /',
+                '@@DOCKER@@',
+                '',
+                '@@INIT@@',
+                init,
+                '@@OLD@@',
+                'none|-|-',
+                '@@IPTABLES@@',
+                'YES'
+              ].join('\n'),
+              stderr: ''
+            }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        const pOpenrc = await probeInstall(probeFixture('openrc', 'Alpine Linux v3.20'))
+        const pSysv = await probeInstall(probeFixture('sysvinit', 'CentOS release 6.10 (Final)'))
+        const pNone = await probeInstall(probeFixture('none', 'Debian GNU/Linux 12 (bookworm)'))
+        console.log(
+          `[smoke] ${
+            pOpenrc.initSystem === 'openrc' &&
+            !pOpenrc.blockers.length &&
+            pOpenrc.initLabel === 'OpenRC' &&
+            pOpenrc.warnings.some((w) => w.includes('OpenRC'))
+              ? 'PASS'
+              : 'FAIL'
+          } 预检不再用 systemd 卡安装 init=${pOpenrc.initSystem} blockers=${pOpenrc.blockers.length}`
+        )
+        console.log(
+          `[smoke] ${
+            pSysv.initSystem === 'sysvinit' &&
+            !pSysv.blockers.length &&
+            pNone.initSystem === 'none' &&
+            !pNone.blockers.length &&
+            pNone.warnings.some((w) => w.includes('重启'))
+              ? 'PASS'
+              : 'FAIL'
+          } SysV / 无 init 也能装 sysv=${pSysv.blockers.length} none=${pNone.blockers.length}`
+        )
+
+        // 旧 daemon.json 里若写着 fd://（systemd socket activation 专用），非 systemd 下必须换掉
+        const fdCfg = normalizeDaemonHosts(
+          { hosts: ['fd://', 'unix:///var/run/docker.sock'] },
+          'openrc'
+        )
+        const fdKeep = normalizeDaemonHosts({ hosts: ['fd://'] }, 'systemd')
+        const fdNone = normalizeDaemonHosts({ hosts: ['tcp://0.0.0.0:2375'] }, 'openrc')
+        console.log(
+          `[smoke] ${
+            fdCfg.changed &&
+            fdCfg.hosts?.length === 1 &&
+            (fdCfg.hosts?.[0] ?? '') === 'unix:///var/run/docker.sock' &&
+            !fdKeep.changed &&
+            !fdNone.changed
+              ? 'PASS'
+              : 'FAIL'
+          } 非 systemd 下 fd:// 换成 unix socket 并去重 ${JSON.stringify(fdCfg.hosts)}`
+        )
+        } // ── /install
+
+        // ── 分段 compose：Compose 导出：清单、恢复脚本、缺失与反推（pnpm verify -- docker:compose）
+        if (on('compose')) {
+        /* ---- 项目动作：up / down 的命令拼装、安全校验、服务列表过滤 ---- */
+        const cmpActCmds: string[] = []
+        // 整段脚本一次 exec，桩必须一律回 rc=0 —— 不能按「含 docker compose version」特判，
+        // 脚本本身就带这行，特判会让成功路径也拿不到 rc
+        const cmpActExec = async (cmd: string) => {
+          cmpActCmds.push(cmd)
+          return { code: 0, stdout: 'Container landrevive-web-1  Started\nrc=0', stderr: '' }
+        }
+        let cmpUpOut = ''
+        let cmpUpErr = ''
+        try {
+          cmpUpOut = await dockerComposeAction(cmpActExec, {
+            name: 'landrevive',
+            configFiles: [
+              '/database/LandRevive/docker-compose.yml',
+              '/database/LandRevive/docker-compose.override.yml'
+            ],
+            action: 'up'
+          })
+        } catch (err) {
+          // 断言里要看到原因，不能让一个未捕获异常把整段后续都带走
+          cmpUpErr = err instanceof Error ? err.message : String(err)
+        }
+        const upScript = cmpActCmds.join('\n')
+        // 兼容 v1 的前缀判断必须每次都跑；-f 按原顺序，项目名单独 -p
+        console.log(
+          `[smoke] ${
+            upScript.includes('if docker compose version') &&
+            !cmpUpErr &&
+            upScript.includes(
+              "$DC -p 'landrevive' -f '/database/LandRevive/docker-compose.yml' -f '/database/LandRevive/docker-compose.override.yml' up -d"
+            ) &&
+            cmpUpOut.includes('Started')
+              ? 'PASS'
+              : 'FAIL'
+          } compose 启动按 -p + 多个 -f 拼命令 ${cmpUpErr || upScript.split('\n').slice(-1)[0]}`
+        )
+
+        cmpActCmds.length = 0
+        let downErr = ''
+        try {
+          await dockerComposeAction(cmpActExec, { name: 'landrevive', configFiles: [], action: 'down' })
+        } catch (err) {
+          downErr = err instanceof Error ? err.message : String(err)
+        }
+        const downScript = cmpActCmds.join('\n')
+        console.log(
+          `[smoke] ${
+            !downErr &&
+            downScript.includes("$DC -p 'landrevive' down") &&
+            !downScript.includes(' -f ')
+              ? 'PASS'
+              : 'FAIL'
+          } compose down 只按项目名，不带 -f（配置文件可能已不在）${downErr} `
+        )
+
+        // 项目名和配置文件路径都拼进 shell：必须在发命令之前拦住
+        let cmpActBadName = ''
+        let cmpActBadPath = ''
+        const cmpGuardBefore = cmpActCmds.length
+        try {
+          await dockerComposeAction(cmpActExec, { name: 'x; rm -rf /', configFiles: [], action: 'down' })
+          cmpActBadName = 'NOT-REJECTED'
+        } catch (err) {
+          cmpActBadName = err instanceof Error ? err.message : String(err)
+        }
+        try {
+          await dockerComposeAction(cmpActExec, {
+            name: 'ok',
+            configFiles: ['relative/docker-compose.yml'],
+            action: 'up'
+          })
+          cmpActBadPath = 'NOT-REJECTED'
+        } catch (err) {
+          cmpActBadPath = err instanceof Error ? err.message : String(err)
+        }
+        console.log(
+          `[smoke] ${
+            cmpActBadName.includes('非法') &&
+            cmpActBadPath.includes('非法') &&
+            cmpActCmds.length === cmpGuardBefore
+              ? 'PASS'
+              : 'FAIL'
+          } compose 非法项目名 / 相对路径在发命令前拦住 `
+        )
+
+        // 服务列表用 label 过滤，且项目名同样过白名单
+        cmpActCmds.length = 0
+        const svcExec = async (cmd: string) => {
+          cmpActCmds.push(cmd)
+          return {
+            code: 0,
+            stdout: '{"ID":"abc","Names":"landrevive-web-1","State":"running"}\n',
+            stderr: ''
+          }
+        }
+        const svcList = await dockerComposeServices(svcExec, 'landrevive')
+        console.log(
+          `[smoke] ${
+            svcList.length === 1 &&
+            svcList[0].name === 'landrevive-web-1' &&
+            cmpActCmds[0].includes("--filter 'label=com.docker.compose.project=landrevive'")
+              ? 'PASS'
+              : 'FAIL'
+          } compose 服务列表按项目 label 过滤 ${cmpActCmds[0]}`
+        )
+
+        /**
+         * Compose 项目导出：只验命令编排（真导一次要看项目体积）。
+         * 假 exec 让 docker ps 回两个重复镜像、inspect 回 200/300MB、df 回 100GB，
+         * 这样镜像去重、save 目标、清单内容、恢复脚本、临时目录清理都能断言。
+         */
+        const cmpCmds: string[] = []
+        const cmpExec = async (cmd: string) => {
+          cmpCmds.push(cmd)
+          // 两个配置文件都在服务器上（正常情况）
+          if (cmd.includes('test -f') && cmd.includes('docker-compose')) {
+            return { code: 0, stdout: 'YES\n', stderr: '' }
+          }
+          if (cmd.includes('docker ps -a --filter')) {
+            return { code: 0, stdout: 'nginx:1.27\nmysql:8.0\nnginx:1.27\n', stderr: '' }
+          }
+          if (cmd.includes('docker image inspect')) {
+            return {
+              code: 0,
+              // 现在按镜像逐个 inspect：每个 250MB，两个镜像合计 500MB
+              stdout: `${250 * 1024 * 1024}\n`,
+              stderr: ''
+            }
+          }
+          if (cmd.includes('df -Pk /tmp')) {
+            return {
+              code: 0,
+              stdout:
+                'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 1000 104856600 1% /\n',
+              stderr: ''
+            }
+          }
+          if (cmd.includes('hostname')) return { code: 0, stdout: 'ycx-206\n', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        const cmpPlan = await prepareComposeBundle(
+          cmpExec,
+          {
+            name: 'landrevive',
+            configFiles: '/opt/landrevive/docker-compose.yml,/opt/landrevive/docker-compose.override.yml',
+            status: 'running(4)'
+          },
+          { includeImages: true }
+        )
+        const cmpText = cmpCmds.join('\n')
+        const decodeB64 = (cmd: string) => {
+          const m = cmd.match(/printf '%s' '([A-Za-z0-9+/=]+)'/)
+          return m ? Buffer.from(m[1], 'base64').toString('utf8') : ''
+        }
+        const cmpManifest = decodeB64(cmpCmds.find((c) => c.includes('/MANIFEST.json')) || '')
+        const cmpRestore = decodeB64(cmpCmds.find((c) => c.includes('/restore.sh')) || '')
+        let cmpJson: Record<string, unknown> = {}
+        try {
+          cmpJson = JSON.parse(cmpManifest) as Record<string, unknown>
+        } catch {
+          cmpJson = {}
+        }
+        const cpCount = cmpCmds.filter((c) => c.trim().startsWith('cp -a')).length
+        console.log(
+          `[smoke] ${
+            cpCount === 2 &&
+            cmpText.includes("cp -a '/opt/landrevive/docker-compose.yml'") &&
+            cmpText.includes('docker-compose.override.yml')
+              ? 'PASS'
+              : 'FAIL'
+          } compose 导出收集两个配置文件 ${cpCount}`
+        )
+        const saveLine = cmpCmds.find((c) => c.includes('docker save -o')) || ''
+        console.log(
+          `[smoke] ${
+            cmpPlan.images.length === 2 &&
+            [...cmpPlan.images].sort().join(',') === 'mysql:8.0,nginx:1.27' &&
+            saveLine.includes(`${cmpPlan.dir}/images.tar`) &&
+            saveLine.includes("'nginx:1.27'") &&
+            saveLine.includes("'mysql:8.0'")
+              ? 'PASS'
+              : 'FAIL'
+          } compose 导出镜像去重后 docker save ${JSON.stringify(cmpPlan.images)}`
+        )
+        console.log(
+          `[smoke] ${
+            cmpJson.project === 'landrevive' &&
+            cmpJson.host === 'ycx-206' &&
+            Array.isArray(cmpJson.images) &&
+            (cmpJson.images as string[]).length === 2 &&
+            cmpJson.includesImages === true
+              ? 'PASS'
+              : 'FAIL'
+          } compose 导出清单记录项目/来源主机/镜像 ${JSON.stringify(cmpJson).slice(0, 160)}`
+        )
+        console.log(
+          `[smoke] ${
+            cmpRestore.includes('docker load -i images.tar') &&
+            cmpRestore.includes("docker compose -p 'landrevive'") &&
+            cmpRestore.includes("-f 'files/docker-compose.yml'") &&
+            cmpRestore.includes("-f 'files/docker-compose.override.yml'") &&
+            cmpRestore.includes('up -d')
+              ? 'PASS'
+              : 'FAIL'
+          } compose 恢复脚本按原项目名与文件顺序启动 ${cmpRestore.replace(/\n/g, ' | ').slice(0, 160)}`
+        )
+        console.log(
+          `[smoke] ${
+            cmpPlan.streamCommand === `tar -czf - -C '${cmpPlan.dir}' .` &&
+            cmpPlan.cleanup === `rm -rf '${cmpPlan.dir}' '${cmpPlan.dir}.tar.gz'` &&
+            cmpPlan.estimatedBytes === 500 * 1024 * 1024 && !('streamBytes' in cmpPlan)
+              ? 'PASS'
+              : 'FAIL'
+          } compose 兜底流式命令、临时目录与包一起清、不给 gzip 后体积瞎估 ${
+            cmpPlan.streamCommand
+          }`
+        )
+
+        /*
+         * 打包落盘：这是进度条拿到真实分母的唯一来源。
+         *
+         * 断言三件事：命令真的 -czf 到 <dir>.tar.gz（不是打进包里）、
+         * wc -c 的值被原样当 bytes 返回、空间不足时给 null 而不是抛错（要能降级）。
+         */
+        const packCmds: string[] = []
+        const packExec = async (cmd: string) => {
+          packCmds.push(cmd)
+          if (cmd.includes('df -Pk /tmp')) {
+            return {
+              code: 0,
+              stdout:
+                'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 1000 104856600 1% /\n',
+              stderr: ''
+            }
+          }
+          if (cmd.startsWith('tar -czf')) return { code: 0, stdout: '', stderr: '' }
+          if (cmd.includes('wc -c <')) return { code: 0, stdout: '139586437\n', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        const packed = await packComposeBundle(packExec, '/tmp/thshell-compose-abc', 500 * 1024 * 1024)
+        const packTar = packCmds.find((c) => c.startsWith('tar -czf')) || ''
+        console.log(
+          `[smoke] ${
+            !!packed &&
+            packed.bytes === 139586437 &&
+            packTar === `tar -czf '/tmp/thshell-compose-abc.tar.gz' -C '/tmp/thshell-compose-abc' . 2>&1` &&
+            packCmds.some((c) => c.includes("wc -c < '/tmp/thshell-compose-abc.tar.gz'"))
+              ? 'PASS'
+              : 'FAIL'
+          } compose 先落 tar.gz 再取真实字节 ${packTar} → ${packed?.bytes}`
+        )
+
+        // /tmp 只剩 10 MB：不能写半个包，直接给 null 让调用方降级为流式
+        const tightExec = async (cmd: string) => {
+          if (cmd.includes('df -Pk /tmp')) {
+            return {
+              code: 0,
+              stdout:
+                'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 104847600 10240 99% /\n',
+              stderr: ''
+            }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        let tightPacked: unknown = 'THREW'
+        try {
+          tightPacked = await packComposeBundle(tightExec, '/tmp/thshell-compose-def', 500 * 1024 * 1024)
+        } catch {
+          tightPacked = 'THREW'
+        }
+        console.log(
+          `[smoke] ${tightPacked === null ? 'PASS' : 'FAIL'} compose /tmp 放不下整包时降级为流式 ${String(
+            tightPacked
+          )}`
+        )
+
+        // tar 中途被写满（预判没拦住）：删半成品、返回 null，同样降级
+        const fullExec = async (cmd: string) => {
+          if (cmd.includes('df -Pk /tmp')) {
+            return { code: 0, stdout: 'Filesystem 1024-blocks Used Available\n/dev/sda1 104857600 1000 104856600\n', stderr: '' }
+          }
+          if (cmd.startsWith('tar -czf')) {
+            return { code: 2, stdout: "tar: ./images.tar: Cannot write: No space left on device\n", stderr: '' }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        let fullPacked: unknown = 'THREW'
+        try {
+          fullPacked = await packComposeBundle(fullExec, '/tmp/thshell-compose-ghi', 0)
+        } catch {
+          fullPacked = 'THREW'
+        }
+        console.log(
+          `[smoke] ${fullPacked === null ? 'PASS' : 'FAIL'} compose 打包被写满时删半成品并降级 ${String(
+            fullPacked
+          )}`
+        )
+
+        /*
+         * total 是估算的分母，成功时**不能**把它当成实际字节。
+         * 曾经 finish() 里有一句 `transferred = total`，结果 Compose 包落到磁盘 133 MB，
+         * 传输记录里却写着镜像原始大小 412 MB，跟资源管理器对不上。
+         */
+        const repFrames: TransferProgress[] = []
+        const rep = createReporter(
+          {
+            sessionId: 'smoke',
+            direction: 'download',
+            filename: 'demo.tar.gz',
+            from: 'compose demo',
+            to: '/tmp/demo.tar.gz',
+            total: 1000
+          },
+          (p) => repFrames.push(p)
+        )
+        rep.add(320)
+        rep.finish()
+        const repLast = repFrames[repFrames.length - 1]
+        console.log(
+          `[smoke] ${
+            !!repLast && repLast.done && repLast.transferred === 320 && repLast.total === 1000
+              ? 'PASS'
+              : 'FAIL'
+          } 传输完成保留真实字节，不拿估算分母顶替 ${JSON.stringify({
+            transferred: repLast?.transferred,
+            total: repLast?.total
+          })}`
+        )
+
+        // 只导定义：不碰 docker save，恢复脚本也不 load 镜像
+        const cmpCmds2: string[] = []
+        const cmpExec2 = async (cmd: string) => {
+          cmpCmds2.push(cmd)
+          if (cmd.includes('test -f') && cmd.includes('docker-compose')) {
+            return { code: 0, stdout: 'YES\n', stderr: '' }
+          }
+          return { code: 0, stdout: cmd.includes('hostname') ? 'ycx-206\n' : '', stderr: '' }
+        }
+        const cmpPlan2 = await prepareComposeBundle(
+          cmpExec2,
+          { name: 'planning-eval', configFiles: '/data/planning-eval/docker-compose.yml' },
+          { includeImages: false }
+        )
+        const cmpRestore2 = decodeB64(cmpCmds2.find((c) => c.includes('/restore.sh')) || '')
+        console.log(
+          `[smoke] ${
+            !cmpCmds2.some((c) => c.includes('docker save')) &&
+            cmpPlan2.images.length === 0 &&
+            !cmpRestore2.includes('docker load') &&
+            cmpRestore2.includes("docker compose -p 'planning-eval'")
+              ? 'PASS'
+              : 'FAIL'
+          } compose 只导定义时不打包镜像 ${cmpPlan2.files.join(',')}`
+        )
+
+        // 注入与非法输入：项目名进 label 过滤、配置路径进 cp，都必须先过白名单
+        let cmpBadName = ''
+        try {
+          await prepareComposeBundle(cmpExec2, { name: 'x; rm -rf /', configFiles: '/a/b.yml' }, { includeImages: false })
+          cmpBadName = 'NOT-REJECTED'
+        } catch {
+          cmpBadName = 'REJECTED'
+        }
+        const cmpRel = parseComposeConfigFiles('docker-compose.yml, /abs/ok.yml, /bad\nrm -rf /')
+        console.log(
+          `[smoke] ${
+            cmpBadName === 'REJECTED' &&
+            cmpRel.length === 2 &&
+            cmpRel.includes('docker-compose.yml') &&
+            cmpRel.includes('/abs/ok.yml') &&
+            !cmpRel.some((f) => f.includes('\n'))
+              ? 'PASS'
+              : 'FAIL'
+          } compose 项目名与配置路径白名单 ${cmpBadName} ${JSON.stringify(cmpRel)}`
+        )
+
+        // 部分缺失：跳过服务器上不存在的那份，归档里只留能读到的
+        const cmpCmds3: string[] = []
+        const cmpExec3 = async (cmd: string) => {
+          cmpCmds3.push(cmd)
+          if (cmd.includes('test -f')) {
+            return { code: 0, stdout: cmd.includes('override') ? 'NO\n' : 'YES\n', stderr: '' }
+          }
+          if (cmd.includes('hostname')) return { code: 0, stdout: 'ycx-206\n', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        const cmpPlan3 = await prepareComposeBundle(
+          cmpExec3,
+          {
+            name: 'landrevive',
+            configFiles: '/database/LandRevive/docker-compose.yml,/D:/IdeaProjects/LandRevive/docker-compose.override.yml'
+          },
+          { includeImages: false }
+        )
+        console.log(
+          `[smoke] ${
+            !cmpPlan3.generated &&
+            cmpPlan3.files.length === 1 &&
+            cmpPlan3.files[0] === 'docker-compose.yml' &&
+            cmpPlan3.missingFiles.length === 1 &&
+            cmpPlan3.missingFiles[0].includes('override')
+              ? 'PASS'
+              : 'FAIL'
+          } compose 导出跳过服务器上缺失的配置文件 ${JSON.stringify(cmpPlan3.files)} / ${JSON.stringify(cmpPlan3.missingFiles)}`
+        )
+
+        // 全部缺失：按运行中的容器反推一份 compose（docker context 部署的项目只能这样导）
+        const cmpCmds4: string[] = []
+        const inspectFixture = [
+          {
+            Name: '/p-web-1',
+            Config: {
+              Image: 'nginx:1.27',
+              Env: ['TZ=Asia/Shanghai', 'API_TOKEN=a$b', 'PATH=/usr/bin:/bin'],
+              Labels: { 'com.docker.compose.service': 'web' }
+            },
+            HostConfig: {
+              RestartPolicy: { Name: 'unless-stopped' },
+              PortBindings: { '80/tcp': [{ HostIp: '', HostPort: '8080' }] }
+            },
+            Mounts: [
+              { Type: 'volume', Name: 'p_html', Destination: '/usr/share/nginx/html', RW: true }
+            ],
+            NetworkSettings: { Networks: { p_default: {} } }
+          },
+          {
+            Name: '/p-db-1',
+            Config: { Image: 'postgres:15', Labels: { 'com.docker.compose.service': 'db' } },
+            HostConfig: { RestartPolicy: { Name: 'always' } },
+            Mounts: [{ Type: 'bind', Source: '/data/pg', Destination: '/var/lib/postgresql/data', RW: true }],
+            NetworkSettings: { Networks: { p_default: {} } }
+          }
+        ]
+        const cmpExec4 = async (cmd: string) => {
+          cmpCmds4.push(cmd)
+          if (cmd.includes('test -f')) return { code: 0, stdout: 'NO\n', stderr: '' }
+          // 镜像自带 ENV：PATH 应被过滤掉，TZ / TOKEN 这类项目变量要留下
+          if (cmd.includes('docker image inspect')) {
+            return { code: 0, stdout: '["PATH=/usr/bin:/bin"]\n', stderr: '' }
+          }
+          if (cmd.includes('docker inspect $(docker ps')) {
+            return { code: 0, stdout: JSON.stringify(inspectFixture), stderr: '' }
+          }
+          if (cmd.includes('hostname')) return { code: 0, stdout: 'ycx-206\n', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        const cmpPlan4 = await prepareComposeBundle(
+          cmpExec4,
+          { name: 'p', configFiles: 'D:\\proj\\docker-compose.yml' },
+          { includeImages: false }
+        )
+        const genCmd = cmpCmds4.find((c) => c.includes('docker-compose.generated.yml')) || ''
+        const genYaml = decodeB64(genCmd)
+        console.log(
+          `[smoke] ${
+            cmpPlan4.generated &&
+            cmpPlan4.files.length === 1 &&
+            cmpPlan4.files[0] === 'docker-compose.generated.yml' &&
+            cmpPlan4.missingFiles.length === 1 &&
+            genYaml.includes('image: "nginx:1.27"') &&
+            genYaml.includes('"8080:80"') &&
+            genYaml.includes('"TZ=Asia/Shanghai"') &&
+            genYaml.includes('a$$b') &&
+            !genYaml.includes('PATH=') &&
+            genYaml.includes('"p_html:/usr/share/nginx/html"') &&
+            genYaml.includes('"/data/pg:/var/lib/postgresql/data"') &&
+            genYaml.includes('"web":') &&
+            genYaml.includes('"db":')
+              ? 'PASS'
+              : 'FAIL'
+          } compose 配置文件全缺时从容器反推 ${genYaml.replace(/\n/g, ' | ').slice(0, 200)}`
+        )
+        console.log(
+          `[smoke] ${
+            // 反推出来的网络/卷不能标 external —— 目标机上没有，compose up 会直接失败。
+            // 用 name: 锁原名，缺就建、有就复用。
+            genYaml.includes('networks:\n  "p_default":\n    name: "p_default"') &&
+            genYaml.includes('volumes:\n  "p_html":\n    name: "p_html"') &&
+            !genYaml.includes('external: true')
+              ? 'PASS'
+              : 'FAIL'
+          } compose 反推的网络与卷可自动创建 ${genYaml.slice(-160).replace(/\n/g, ' | ')}`
+        )
+        // ── Compose 导入：上传 → 解包 → 还原 → load → up → 校验（假 exec，不碰真机）
+        const impLocal = path.join(os.tmpdir(), `thshell-smoke-compose-${Date.now()}.tar.gz`)
+        fs.writeFileSync(impLocal, Buffer.alloc(64))
+        const impManifest = {
+          generator: 'ThShell',
+          project: 'landrevive',
+          host: 'ycx-206',
+          files: [
+            { name: 'files/docker-compose.yml', source: '/database/LandRevive/docker-compose.yml' },
+            {
+              name: 'files/docker-compose.override.yml',
+              source: '/database/LandRevive/docker-compose.override.yml'
+            },
+            { name: 'files/.env', source: '/database/LandRevive/.env' }
+          ],
+          images: ['nginx:1.27', 'mysql:8.0'],
+          includesImages: true
+        }
+        const impSteps: string[] = []
+        const impCmds: string[] = []
+        const impExec = async (cmd: string) => {
+          impCmds.push(cmd)
+          if (cmd.includes('df -Pk /tmp')) {
+            return {
+              code: 0,
+              stdout:
+                'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 104857600 1000 104856600 1% /\n',
+              stderr: ''
+            }
+          }
+          if (cmd.includes('wc -c <') && cmd.includes('bundle.tar.gz')) {
+            return { code: 0, stdout: '64\n', stderr: '' }
+          }
+          if (cmd.includes('tar --no-same-owner -xzf')) return { code: 0, stdout: '', stderr: '' }
+          if (cmd.includes('MANIFEST.json')) {
+            return { code: 0, stdout: `${JSON.stringify(impManifest)}\n`, stderr: '' }
+          }
+          if (cmd.includes('ls -1 ')) return { code: 0, stdout: '', stderr: '' }
+          if (cmd.includes('printf %s "$HOME"')) return { code: 0, stdout: '/root\n', stderr: '' }
+          if (cmd.includes('docker compose version')) return { code: 0, stdout: 'v2\n', stderr: '' }
+          if (cmd.includes('test -f') && cmd.includes('images.tar')) {
+            return { code: 0, stdout: 'YES\n', stderr: '' }
+          }
+          if (cmd.includes('wc -c <') && cmd.includes('images.tar')) {
+            return { code: 0, stdout: '2097152\n', stderr: '' }
+          }
+          if (cmd.includes('docker load -i')) {
+            return {
+              code: 0,
+              stdout: 'Loaded image: nginx:1.27\nLoaded image: mysql:8.0\n',
+              stderr: ''
+            }
+          }
+          if (cmd.includes('docker ps -aq --filter')) return { code: 0, stdout: '', stderr: '' }
+          if (cmd.includes('docker compose -p')) {
+            return { code: 0, stdout: 'Container landrevive-web-1  Started\n', stderr: '' }
+          }
+          if (cmd.includes('docker ps -a --filter')) {
+            return {
+              code: 0,
+              stdout:
+                'landrevive-web-1\trunning\tUp 3 seconds\nlandrevive-db-1\trunning\tUp 2 seconds\n',
+              stderr: ''
+            }
+          }
+          if (cmd.includes('test -f')) return { code: 0, stdout: 'YES\n', stderr: '' }
+          if (cmd.includes('test -d')) return { code: 0, stdout: 'NO\n', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        const impRes = await importComposeProject(impExec, impLocal, {
+          onStep: (step) => impSteps.push(step),
+          upload: async () => {}
+        })
+        fs.unlinkSync(impLocal)
+        const upCmd = impCmds.find((c) => c.includes('docker compose -p')) || ''
+        const stepOrder = ['upload', 'unpack', 'files', 'images', 'start', 'verify']
+          .filter((k) => impSteps.includes(k))
+          .join(',')
+        console.log(
+          `[smoke] ${
+            impRes.ok &&
+            impRes.project === 'landrevive' &&
+            impRes.dir === '/database/LandRevive' &&
+            impRes.containers === 2 &&
+            stepOrder === 'upload,unpack,files,images,start,verify'
+              ? 'PASS'
+              : 'FAIL'
+          } compose 导入按清单还原并起项目 ${JSON.stringify({ dir: impRes.dir, n: impRes.containers, stepOrder })}`
+        )
+        console.log(
+          `[smoke] ${
+            upCmd.includes("cd '/database/LandRevive'") &&
+            upCmd.includes("-p 'landrevive'") &&
+            upCmd.includes("-f '/database/LandRevive/docker-compose.yml'") &&
+            upCmd.includes("-f '/database/LandRevive/docker-compose.override.yml'") &&
+            !upCmd.includes("-f '/database/LandRevive/.env'") &&
+            impCmds.some((c) => c.includes('cp -af') && c.includes('files/.'))
+              ? 'PASS'
+              : 'FAIL'
+          } compose 导入按清单顺序 -f 启动且跳过 .env ${upCmd}`
+        )
+        // 目标目录进 mkdir / cp：系统目录、相对路径、含 .. 的一律先拒
+        let impBadRoot = ''
+        let impBadRel = ''
+        let impBadDots = ''
+        let impHome = ''
+        try {
+          impHome = await resolveTargetDir(impExec, '~/projects/demo', '')
+        } catch {
+          impHome = 'THREW'
+        }
+        try {
+          await resolveTargetDir(impExec, '/', '')
+          impBadRoot = 'NOT-REJECTED'
+        } catch {
+          impBadRoot = 'REJECTED'
+        }
+        try {
+          await resolveTargetDir(impExec, 'relative/x', '')
+          impBadRel = 'NOT-REJECTED'
+        } catch {
+          impBadRel = 'REJECTED'
+        }
+        try {
+          await resolveTargetDir(impExec, '/opt/../etc/x', '')
+          impBadDots = 'NOT-REJECTED'
+        } catch {
+          impBadDots = 'REJECTED'
+        }
+        console.log(
+          `[smoke] ${
+            impBadRoot === 'REJECTED' &&
+            impBadRel === 'REJECTED' &&
+            impBadDots === 'REJECTED' &&
+            impHome === '/root/projects/demo'
+              ? 'PASS'
+              : 'FAIL'
+          } compose 导入目标目录白名单 ${JSON.stringify({ impHome, impBadRoot, impBadRel, impBadDots })}`
+        )
+
+        // 选错文件：镜像包（files/ 里只有 images.tar）要提前说清，不能等到 compose up 才报
+        const impNotComposeExec = async (cmd: string) => {
+          if (cmd.includes('df -Pk /tmp')) return { code: 0, stdout: '', stderr: '' }
+          if (cmd.includes('wc -c <') && cmd.includes('bundle.tar.gz')) {
+            return { code: 0, stdout: '64\n', stderr: '' }
+          }
+          if (cmd.includes('MANIFEST.json')) return { code: 0, stdout: '', stderr: '' }
+          if (cmd.includes('ls -1 ')) return { code: 0, stdout: 'images.tar\n', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        const impLocal2 = path.join(os.tmpdir(), `thshell-smoke-compose-bad-${Date.now()}.tar.gz`)
+        fs.writeFileSync(impLocal2, Buffer.alloc(64))
+        let impNotCompose = ''
+        try {
+          await importComposeProject(impNotComposeExec, impLocal2, { upload: async () => {} })
+          impNotCompose = 'NOT-REJECTED'
+        } catch (err) {
+          impNotCompose = err instanceof Error ? err.message : String(err)
+        }
+        fs.unlinkSync(impLocal2)
+        console.log(
+          `[smoke] ${
+            impNotCompose.includes('没有 compose 文件') ? 'PASS' : 'FAIL'
+          } compose 导入拦下镜像包 ${impNotCompose.split('\n')[0].slice(0, 60)}`
+        )
+
+        // compose CLI 识别：v2 插件 / v1 独立二进制 / 都没有 —— 三种都要认得住
+        const cliStub = (out: string) => async () => ({ code: 0, stdout: out, stderr: '' })
+        const cliV2 = await detectComposeCli(cliStub('v2\n'))
+        const cliV1 = await detectComposeCli(cliStub('v1\n'))
+        const cliNone = await detectComposeCli(cliStub('none\n'))
+        console.log(
+          `[smoke] ${
+            cliV2 === 'docker compose' && cliV1 === 'docker-compose' && cliNone === ''
+              ? 'PASS'
+              : 'FAIL'
+          } compose CLI 兼容 v2 插件与 v1 独立二进制 ${JSON.stringify({ cliV2, cliV1, cliNone })}`
+        )
+
+        } // ── /compose
+
+
+        // ── 分段 registry：仓库源：login / tag / push（pnpm verify -- docker:registry）
+        if (on('registry')) {
         // 镜像仓库源：login 密码走 stdin（命令行里没有密码）、host 白名单、前缀拼接不重复
         const loginCmd = dockerLoginCommand('harbor.example.com:5000', 'admin')
         const tagCmd = dockerTagCommand('nginx:1.27', 'harbor.example.com:5000/team/app:v1')
@@ -977,14 +2123,35 @@ function createWindow(): void {
         console.log(
           `[smoke] ${ipcHandlers.has('docker:registry-login') && ipcHandlers.has('docker:registry-push') ? 'PASS' : 'FAIL'} 仓库 IPC 已注册`
         )
+        } // ── /registry
 
+        // ── 分段 install：一键安装：架构归一 / 内置包 / IPC（pnpm verify -- docker:install）
+        if (on('install')) {
         // 一键安装：架构归一 + 内置包路径 + IPC 注册（不碰真机、不上传大包）
         const archX64 = normalizeArch('x86_64') === 'x64'
         const archArm = normalizeArch('aarch64') === 'arm64'
         const archArmhf = normalizeArch('armv7l') === 'armhf' && normalizeArch('armv8l') === 'armhf'
-        const archBad = normalizeArch('mips') === 'unknown'
+        const archArmel = normalizeArch('armv6l') === 'armel'
+        const archOdd =
+          normalizeArch('ppc64le') === 'ppc64le' &&
+          normalizeArch('s390x') === 's390x' &&
+          normalizeArch('riscv64') === 'riscv64'
+        const archBad = normalizeArch('mips') === 'unknown' && normalizeArch('loongarch64') === 'unknown'
         console.log(
-          `[smoke] ${archX64 && archArm && archArmhf && archBad ? 'PASS' : 'FAIL'} 安装架构归一 x64/arm64/armhf/unknown`
+          `[smoke] ${archX64 && archArm && archArmhf && archArmel && archOdd && archBad ? 'PASS' : 'FAIL'} 安装架构归一 x64/arm64/armhf/armel/ppc64le/s390x/riscv64/unknown`
+        )
+        // 版本按架构分开写在 manifest 里：x86 系留在 27.x（保 cgroup v1 老系统），
+        // ppc64le 那批只有 29.x。三类信息缺一样都算清单坏了：版本号、sha256、compose。
+        const coreArchs = ['x64', 'arm64', 'armhf'] as const
+        const partOk = (p?: { version?: string; sha256?: string }) =>
+          !!p && /^\d+\.\d+\.\d+$/.test(p.version || '') && /^[0-9a-f]{64}$/.test(p.sha256 || '')
+        const manifestOk = coreArchs.every((a) => {
+          const b = archBundle(a)
+          return !!b && partOk(b.docker) && partOk(b.compose || undefined)
+        })
+        console.log(
+          `[smoke] ${manifestOk ? 'PASS' : 'FAIL'} manifest 按架构分版本 ` +
+            `x64=${bundledDockerVersion('x64')} ppc64le=${bundledDockerVersion('ppc64le') || '未内置'} riscv64=${bundledDockerVersion('riscv64') || '未内置'}`
         )
         const binRoot = bundledBinDir()
         const x64Dir = bundleArchDir('x64')
@@ -998,7 +2165,10 @@ function createWindow(): void {
         console.log(
           `[smoke] ${ipcHandlers.has('docker:install-probe') && ipcHandlers.has('docker:install') ? 'PASS' : 'FAIL'} 一键安装 IPC 已注册`
         )
+        } // ── /install
 
+        // ── 分段 registry：仓库配置与 data-root（命令构造 + 编排）（pnpm verify -- docker:registry）
+        if (on('registry')) {
         // daemon.json 仓库配置：地址校验 + 写回命令形态（不碰真机）
         const mirrorOk = validateMirror('https://docker.1ms.run').ok
         const mirrorBad =
@@ -1047,17 +2217,44 @@ function createWindow(): void {
           `[smoke] ${cfgCmd.includes('base64 -d') && cfgCmd.includes("'/etc/docker/daemon.json'") && readCfgCmd.includes('cat') ? 'PASS' : 'FAIL'} daemon.json 读写命令走 base64 ${cfgCmd.split('\n')[0]}`
         )
 
+        // 用假 exec 把 changeDataRoot 的编排真跑一遍（不碰真机）。
+        // 之前只验命令构造，结果 run() 返回值被当成 exec 结果对象——
+        // `(await run(...)).stdout.trim()` 拿到 undefined，备份那一步直接 TypeError，
+        // 用户看到的就是「失败：Cannot read properties of undefined (reading 'trim')」。
+        const fakeCalls: string[] = []
+        const drFakeExec = async (cmd: string) => {
+          fakeCalls.push(cmd)
+          const out = (stdout: string) => ({ code: 0, stdout, stderr: '' })
+          if (cmd.trim() === 'id -u 2>/dev/null') return out('0\n')
+          if (cmd.includes('@@ROOT@@')) {
+            return out('{"data-root":"/var/lib/docker"}\n@@ROOT@@\n/var/lib/docker\n')
+          }
+          if (cmd.includes('docker info --format')) return out('/data/docker\n')
+          if (cmd.includes('if [ -e ')) return out('ABSENT\n')
+          if (cmd.includes('then echo YES')) return out('YES\n')
+          return out('')
+        }
+        const drFlow = await changeDataRoot(drFakeExec, { newRoot: '/data/docker', migrate: true })
+        const drWrote = fakeCalls.some((c) => c.includes('base64 -d'))
+        const drOrder =
+          fakeCalls.findIndex((c) => c.includes("cp -a '/etc/docker/daemon.json'")) <
+          fakeCalls.findIndex((c) => c.includes("cp -a '/var/lib/docker'"))
+        console.log(
+          `[smoke] ${drFlow.ok && drWrote && drOrder ? 'PASS' : 'FAIL'} data-root 流程跑通（备份→停服→迁移→写配置→校验）${drFlow.ok ? '' : ` ${drFlow.log.split('\n').slice(-2).join(' ')}`}`
+        )
+        } // ── /registry
+
+        // 界面分段的地基：连上第一台服务器。只跑纯逻辑分段（compose / install /
+        // registry 的命令构造）时不必付这 7 秒等待。
+        if (on('engine')) {
         await wait(1500)
         await js(
           `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
         )
         await wait(5500)
 
-        const clickSeg = (text: string) =>
-          js(
-            `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('${text}'))?.click()`
-          )
-
+        // ── 分段 engine：容器页首屏：安装引导 / 安装向导（pnpm verify -- docker:engine）
+        if (on('engine')) {
         // 等 probe 回来（多台机器可能要走一次 docker info）
         let hasTab = false
         for (let i = 0; i < 40; i++) {
@@ -1116,7 +2313,11 @@ function createWindow(): void {
           finish()
           return
         }
+        } // ── /engine
+        } // ── /engine 的地基（连服务器）
 
+        // ── 分段 container：容器列表：窄窗口、行数、操作图标（pnpm verify -- docker:container）
+        if (on('container')) {
         /**
          * 容器表是最容易在窄窗口下露馅的地方：列宽一旦写死，合计超过容器宽度，
          * 整个列表底部就会横出一条滚动条（鼠标滚轮还能把内容拖歪）。
@@ -1189,7 +2390,10 @@ function createWindow(): void {
           `[smoke] ${hasStop && !hasStart ? 'PASS' : 'FAIL'} 运行中容器的首颗是「停止」不是「启动」`
         )
         await shot('thshell-docker-containers.png')
+        } // ── /container
 
+        // ── 分段 logs：日志弹窗：跟随、搜索、选区、右键、详情（pnpm verify -- docker:logs）
+        if (on('logs')) {
         // 日志弹窗（取第一个容器的日志按钮）
         await js(`document.querySelector('.dk .row [data-op="logs"]')?.click()`)
         await wait(2500)
@@ -1509,7 +2713,10 @@ function createWindow(): void {
         // 全局 querySelector 会命中已经关掉的那个，等于没关
         await js(`document.querySelector('.detail-dialog .el-dialog__headerbtn')?.click()`)
         await wait(800)
+        } // ── /logs
 
+        // ── 分段 image：镜像页：行数、导入导出、并发（pnpm verify -- docker:image）
+        if (on('image')) {
         await clickSeg('镜像')
         await wait(2200)
         const imgRows = (await js(`document.querySelectorAll('.dk .row').length`)) as number
@@ -1686,11 +2893,198 @@ function createWindow(): void {
           `[smoke] ${cd && cd.badge === '4' && cd.busy >= 1 && !cd.rowDisabled && !cd.impDisabled && concurrent.peak === 4 ? 'PASS' : 'FAIL'} 镜像导入导出并发（2 导出 + 2 导入） ${JSON.stringify(concurrent)}`
         )
         await wait(600)
+        } // ── /image
 
+        // ── 分段 overview：概览页与 Compose 导出弹窗（pnpm verify -- docker:overview）
+        if (on('overview')) {
         await clickSeg('概览')
         await wait(2200)
         await shot('thshell-docker-overview.png')
 
+        // 「可回收」带问号说明：chip 上要有图标，表头「可回收」那一列也要有。
+        // chip 只在有可回收量时渲染，没有就跳过（刚清理完的机器会这样）。
+        const reclaimHint = (await js(`(() => {
+          const chip = document.querySelector('.chip.reclaim')
+          return {
+            chip: !!chip,
+            chipIcon: !!chip?.querySelector('.hint'),
+            headIcon: !!document.querySelector('.df-head .df-help .hint'),
+            // 表头是 5 列 grid，tooltip 不能多包一层，否则第 6 个格子会把列挤歪
+            cols: document.querySelectorAll('.df-head > *').length,
+            text: (chip?.textContent || '').replace(/\\s+/g, ' ').trim()
+          }
+        })()`)) as { chip: boolean; chipIcon: boolean; headIcon: boolean; cols: number; text: string }
+        console.log(
+          reclaimHint.chip
+            ? `[smoke] ${reclaimHint.chipIcon && reclaimHint.headIcon && reclaimHint.cols === 5 ? 'PASS' : 'FAIL'} 可回收带问号说明 ${JSON.stringify(reclaimHint)}`
+            : '[smoke] PASS 可回收带问号说明（当前没有可回收空间，chip 未渲染，跳过）'
+        )
+
+        // Compose 项目导出入口：每行右端有导出按钮，弹窗里能看清项目、文件与镜像体积
+        const cmpRowCount = (await js(`document.querySelectorAll('.compose-row').length`)) as number
+        if (cmpRowCount === 0) {
+          console.log('[smoke] PASS Compose 项目导出入口与弹窗（本机没有 compose 项目，跳过）')
+        } else {
+          const cmpOpened = (await js(`(() => {
+            const b = document.querySelector('.compose-row .cmp-export')
+            if (!b) return 'no-btn'
+            b.click()
+            return 'ok'
+          })()`)) as string
+          // 镜像统计要跑 docker ps + inspect，等它回来再断言文案
+          let cmpProbed = false
+          for (let i = 0; i < 24; i++) {
+            cmpProbed = (await js(`(() => {
+              const d = document.querySelector('.compose-dialog')
+              if (!d) return false
+              const t = d.textContent || ''
+              return !t.includes('正在统计项目镜像')
+            })()`)) as boolean
+            if (cmpProbed) break
+            await wait(250)
+          }
+          const cmpDlg = (await js(`(() => {
+            const d = document.querySelector('.compose-dialog')
+            if (!d) return null
+            const t = (d.textContent || '').replace(/\\s+/g, ' ')
+            return {
+              title: d.querySelector('.el-dialog__title')?.textContent.trim() || '',
+              files: d.querySelectorAll('.cp-file').length,
+              // 体积预期那行：要么「共 N 个镜像 · X」，要么「没有探测到该项目的镜像」
+              meta: /个镜像/.test(t),
+              primary: d.querySelector('.cp-footer .el-button--primary')?.textContent.trim() || '',
+              unchecked: !d.querySelector('.cp-opt .el-checkbox')?.classList.contains('is-checked'),
+              // Windows 路径（docker context 从别的机器部署）必须在弹窗里被标成「不存在」
+              winPath: (d.querySelector('.cp-file')?.textContent || '').includes(':'),
+              miss: !!d.querySelector('.cp-file.miss'),
+              note: !!d.querySelector('.cp-missing')
+            }
+          })()`)) as
+            | {
+                title: string
+                files: number
+                meta: boolean
+                primary: string
+                unchecked: boolean
+                winPath: boolean
+                miss: boolean
+                note: boolean
+              }
+            | null
+          console.log(
+            `[smoke] ${
+              cmpOpened === 'ok' &&
+              cmpProbed &&
+              !!cmpDlg &&
+              cmpDlg.title.includes('导出 Compose 项目') &&
+              cmpDlg.files >= 1 &&
+              cmpDlg.meta &&
+              cmpDlg.unchecked &&
+              cmpDlg.primary.includes('导出') &&
+              (!cmpDlg.winPath || (cmpDlg.miss && cmpDlg.note))
+                ? 'PASS'
+                : 'FAIL'
+            } Compose 项目导出入口与弹窗 ${JSON.stringify(cmpDlg)}`
+          )
+          await shot('thshell-docker-compose-export.png')
+
+          /**
+           * 选完位置就关窗：导出是后台任务（底部「传输」面板给进度、可暂停取消），
+           * 弹窗要是继续挂着，用户既看不了日志也不敢动别的，还容易以为必须等它跑完。
+           *
+           * 桩必须打在主进程：渲染层的 window.api 是 contextBridge 暴露的只读对象，
+           * 在页面里赋值会静默失败 —— 那样真实保存框照样弹出来，冒烟卡在这里等超时。
+           */
+          const origPickSave = ipcHandlers.get('dialog:pickSave')
+          const origComposeExport = ipcHandlers.get('docker:compose-export')
+          ipcMain.removeHandler('dialog:pickSave')
+          register('dialog:pickSave', async () => 'C:\\Users\\smoke\\x-compose.tar.gz')
+          ipcMain.removeHandler('docker:compose-export')
+          register('docker:compose-export', () => new Promise((r) => setTimeout(() => r(true), 1200)))
+
+          const beforeClick = (await js(
+            `!!document.querySelector('.compose-dialog') && document.querySelector('.compose-dialog').offsetParent !== null`
+          )) as boolean
+          await js(
+            `document.querySelector('.compose-dialog .cp-footer .el-button--primary')?.click()`
+          )
+          await wait(500)
+          const closedAfterPick = (await js(`(() => {
+            const d = document.querySelector('.compose-dialog')
+            return !d || d.offsetParent === null || getComputedStyle(d).display === 'none'
+          })()`)) as boolean
+          console.log(
+            `[smoke] ${beforeClick && closedAfterPick ? 'PASS' : 'FAIL'} 选完导出位置后弹窗自动关闭（导出转后台）`
+          )
+
+          // 还原真实现，后面的用例还得用真的导出
+          if (origPickSave) {
+            ipcMain.removeHandler('dialog:pickSave')
+            register('dialog:pickSave', origPickSave)
+          }
+          if (origComposeExport) {
+            ipcMain.removeHandler('docker:compose-export')
+            register('docker:compose-export', origComposeExport)
+          }
+
+          await js(`document.querySelector('.compose-dialog .el-dialog__headerbtn')?.click()`)
+          await wait(400)
+        }
+
+        // 界面：Compose 项目行的操作入口（展开 / 编辑 / 导出）是否都在
+        const cmpBox = (await js(`(() => ({
+          caret: document.querySelectorAll('.compose-row .cmp-caret').length,
+          ops: document.querySelectorAll('.compose-row .cmp-ops .op').length
+        }))()`)) as { caret: number; ops: number }
+        console.log(
+          `[smoke] ${
+            cmpBox.caret === cmpRowCount && (cmpRowCount === 0 || cmpBox.ops >= cmpRowCount * 3)
+              ? 'PASS'
+              : 'FAIL'
+          } Compose 操作入口 ${JSON.stringify(cmpBox)}`
+        )
+
+        // 展开第一个项目：容器列表要真的出来（有容器出 .csvc，没有出空提示）
+        const expandable = (await js(`(() => {
+          const caret = document.querySelector('.compose-row .cmp-caret')
+          if (!caret) return false
+          caret.click()
+          return true
+        })()`)) as boolean
+        if (expandable) {
+          // 服务列表要跑一次 docker ps -a --filter，给够时间
+          await wait(1800)
+          const svcBox = (await js(`(() => {
+            const box = document.querySelector('.cmp-svcs')
+            if (!box) return { open: false, rows: 0, empty: false, text: '' }
+            const rows = [...box.querySelectorAll('.csvc')]
+            return {
+              open: true,
+              rows: rows.length,
+              empty: !!box.querySelector('.cmp-svc-empty'),
+              text: rows
+                .slice(0, 2)
+                .map((r) => (r.textContent || '').replace(/\\s+/g, ' ').trim())
+                .join(' / ')
+            }
+          })()`)) as { open: boolean; rows: number; empty: boolean; text: string }
+          console.log(
+            `[smoke] ${
+              svcBox.open && (svcBox.rows > 0 || svcBox.empty) ? 'PASS' : 'FAIL'
+            } Compose 项目展开出服务列表 ${JSON.stringify(svcBox)}`
+          )
+          await js(
+            `document.querySelector('.cmp-svcs')?.scrollIntoView({ block: 'center' })`
+          )
+          await wait(400)
+        } else {
+          console.log('[smoke] PASS Compose 项目展开出服务列表（本机没有 compose 项目，跳过）')
+        }
+        await shot('thshell-docker-overview.png')
+        } // ── /overview
+
+        // ── 分段 registry：概览页上的仓库配置 / 数据目录 / 重装入口 / 清理按钮（pnpm verify -- docker:registry）
+        if (on('registry')) {
         // 仓库配置弹窗：daemon.json 的 registry-mirrors / insecure-registries 编辑器
         // 顺手留一张图给交付页用（只开不保存，不碰远端 daemon.json）
         const regDlgOpened = (await js(
@@ -1818,19 +3212,28 @@ function createWindow(): void {
         console.log(
           `[smoke] ${prune?.fits ? 'PASS' : 'FAIL'} 等宽后「清理停止的容器」文字没被省略号截断`
         )
+        } // ── /registry
 
+        // ── 分段 network：网络列表（pnpm verify -- docker:network）
+        if (on('network')) {
         await clickSeg('网络')
         await wait(1800)
         const netRows = (await js(`document.querySelectorAll('.dk .row').length`)) as number
         console.log(`[smoke] ${netRows > 0 ? 'PASS' : 'FAIL'} 网络行数=${netRows}`)
         await shot('thshell-docker-networks.png')
+        } // ── /network
 
+        // ── 分段 volume：卷列表（pnpm verify -- docker:volume）
+        if (on('volume')) {
         await clickSeg('卷')
         await wait(1800)
         const volRows = (await js(`document.querySelectorAll('.dk .row').length`)) as number
         console.log(`[smoke] ${volRows > 0 ? 'PASS' : 'FAIL'} 卷行数=${volRows}`)
         await shot('thshell-docker-volumes.png')
+        } // ── /volume
 
+        // ── 分段 exec：进入容器终端（只截图不断言）（pnpm verify -- docker:exec）
+        if (on('exec')) {
         // 进入容器终端：点第一行的 shell 按钮，会切到终端页并执行 docker exec -it
         // 有些镜像（distroless/scratch）没有 sh，失败也正常，只截图不断言。
         // 注意：clickSeg 只切顶层页签，Docker 面板内部的子页签还停在「卷」，
@@ -1856,7 +3259,9 @@ function createWindow(): void {
         } catch (err) {
           console.log('[smoke] exec 终端跳过', err)
         }
+        } // ── /exec
 
+        console.log(`[smoke] docker 冒烟完成（分段：${PARTS.length ? PARTS.join('+') : '全部'}）`)
         finish()
         return
       }
@@ -3526,7 +4931,7 @@ function createWindow(): void {
         const pct11 = ((await js(readImg)) as { pct: number } | null)?.pct ?? 0
         push('切到 1:1 就是 100%', pct11 === 100, `${pct11}%`)
 
-        await js(`document.querySelector('.preview-dialog .img-btn[title="放大"]')?.click()`)
+        await js(`document.querySelector('.preview-dialog .img-btn[aria-label="放大"]')?.click()`)
         await wait(400)
         const pctZoom = ((await js(readImg)) as { pct: number } | null)?.pct ?? 0
         push('还能再放大', pctZoom === 110, `${pctZoom}%`)
@@ -3567,11 +4972,12 @@ function createWindow(): void {
         const w0 = (await js(readWin)) as WinBox | null
         push('标题栏有最小化/最大化/关闭三颗按钮', w0?.btns.length === 3, (w0?.btns || []).join(' / '))
 
-        const clickWin = (title: string) =>
+        // 纯图标按钮的可访问名靠 aria-label（提示气泡走弹层，不是 title）
+        const clickWin = (label: string) =>
           js(
-            `[...document.querySelectorAll('.preview-dialog .win-ctl .wc')].find((b) => (b.getAttribute('title') || '').startsWith(${JSON.stringify(
-              title
-            )}))?.click()`
+            `[...document.querySelectorAll('.preview-dialog .win-ctl .wc')].find((b) => (b.getAttribute('aria-label') || '') === ${JSON.stringify(
+              label
+            )})?.click()`
           )
 
         await clickWin('最大化')
@@ -3644,6 +5050,148 @@ function createWindow(): void {
         await wait(1500)
         const checks: [string, boolean, string][] = []
         const push = (name: string, ok: boolean, detail = '') => checks.push([name, ok, detail])
+
+        // ---- 纯逻辑：八进制解析 + chown/chmod 命令拼装（不依赖服务器） ----
+        let modeBad = ''
+        try {
+          normalizeMode('888')
+          modeBad = 'NOT-REJECTED'
+        } catch {
+          modeBad = 'REJECTED'
+        }
+        push(
+          '权限位只接受 0–7777 的八进制',
+          normalizeMode('750') === 0o750 && normalizeMode(0o4755) === 0o4755 && modeBad === 'REJECTED',
+          `888 ${modeBad}`
+        )
+
+        const permCmds: string[] = []
+        const permExec = async (cmd: string) => {
+          permCmds.push(cmd)
+          // 2755 的目录：改 750 之后应保留 setgid，变成 2750
+          if (cmd.includes('stat -c')) {
+            return { code: 0, stdout: '2755|root|root|0|0|directory\n', stderr: '' }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        await applyRemotePerm(permExec, {
+          path: '/data/demo',
+          mode: 0o750,
+          owner: 'root',
+          group: 'root',
+          recursive: true
+        })
+        const chownAt = permCmds.findIndex((c) => c.startsWith('chown'))
+        const chmodAt = permCmds.findIndex((c) => c.startsWith('chmod'))
+        const chownLine = permCmds[chownAt] || ''
+        const chmodLine = permCmds[chmodAt] || ''
+        push(
+          '先 chown 再 chmod，递归带 -R',
+          chownAt >= 0 &&
+            chmodAt > chownAt &&
+            chownLine.includes("-R 'root':'root' -- '/data/demo'") &&
+            chmodLine.includes("-R 2750 -- '/data/demo'"),
+          `${chownLine} → ${chmodLine}`
+        )
+
+        // 只改属组时必须写 `:group`；写成 `group:` 是把属主也换掉，是另一回事
+        const groupCmds: string[] = []
+        const groupExec = async (cmd: string) => {
+          groupCmds.push(cmd)
+          if (cmd.includes('stat -c')) {
+            return { code: 0, stdout: '644|alice|staff|1000|1000|regular file\n', stderr: '' }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        await applyRemotePerm(groupExec, { path: '/data/a.txt', group: 'staff' })
+        push(
+          '只改属组写成 :group，不动属主',
+          groupCmds.some((c) => c.includes("chown :'staff' -- '/data/a.txt'")),
+          groupCmds.find((c) => c.startsWith('chown')) || '没有 chown'
+        )
+
+        // chown 的 EPERM 要翻成人话，别把英文原样丢给用户
+        const denyExec = async (cmd: string) => {
+          if (cmd.includes('stat -c')) {
+            return { code: 0, stdout: '644|alice|staff|1000|1000|regular file\n', stderr: '' }
+          }
+          if (cmd.startsWith('chown')) {
+            return { code: 1, stdout: "chown: changing ownership of '/data/a.txt': Operation not permitted\n", stderr: '' }
+          }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        let denyMsg = ''
+        try {
+          await applyRemotePerm(denyExec, { path: '/data/a.txt', owner: 'root' })
+          denyMsg = 'NOT-REJECTED'
+        } catch (err) {
+          denyMsg = err instanceof Error ? err.message : String(err)
+        }
+        push(
+          'chown 没权限时给中文原因',
+          denyMsg.includes('需要 root 账号'),
+          denyMsg
+        )
+
+        // ---- 权限预判：非 root 账号要先看清能改什么，不能勾完才报错 ----
+        const idStub = (meUid: number, meName: string) => async (cmd: string) => {
+          if (cmd.startsWith('id -u')) {
+            return { code: 0, stdout: `${meUid}\n${meName}\n`, stderr: '' }
+          }
+          if (cmd.includes('stat -c')) {
+            // 文件属主是 root（uid 0），权限 755
+            return { code: 0, stdout: '755|root|root|0|0|directory\n', stderr: '' }
+          }
+          if (cmd.includes('getfacl')) return { code: 0, stdout: '', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+
+        const permAsRoot = await readRemotePerm(idStub(0, 'root'), '/opt/app')
+        push(
+          'root 登录：权限位与属主都能改',
+          permAsRoot.access.isRoot === true &&
+            permAsRoot.access.canChmod === true &&
+            permAsRoot.access.canChown === true &&
+            !permAsRoot.access.unknown,
+          JSON.stringify(permAsRoot.access)
+        )
+
+        const permAsOther = await readRemotePerm(idStub(1000, 'deploy'), '/opt/app')
+        push(
+          '普通账号看 root 的文件：整窗只读',
+          permAsOther.access.user === 'deploy' &&
+            permAsOther.access.canChmod === false &&
+            permAsOther.access.canChown === false,
+          JSON.stringify(permAsOther.access)
+        )
+
+        // 属主本人：能 chmod，但 chown 仍然只有 root
+        const asOwnerStub = async (cmd: string) => {
+          if (cmd.startsWith('id -u')) return { code: 0, stdout: '1000\ndeploy\n', stderr: '' }
+          if (cmd.includes('stat -c')) return { code: 0, stdout: '644|deploy|staff|1000|1000|regular file\n', stderr: '' }
+          if (cmd.includes('getfacl')) return { code: 0, stdout: '', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        const permAsOwner = await readRemotePerm(asOwnerStub, '/home/deploy/a.txt')
+        push(
+          '属主本人：能改权限位，不能改属主',
+          permAsOwner.access.canChmod === true && permAsOwner.access.canChown === false,
+          JSON.stringify(permAsOwner.access)
+        )
+
+        // id 读不到（busybox）：别替用户做主，放行让后端报错兜底
+        const noIdStub = async (cmd: string) => {
+          if (cmd.startsWith('id -u')) return { code: 127, stdout: '', stderr: 'id: not found\n' }
+          if (cmd.includes('stat -c')) return { code: 0, stdout: '755|root|root|0|0|directory\n', stderr: '' }
+          if (cmd.includes('getfacl')) return { code: 0, stdout: '', stderr: '' }
+          return { code: 0, stdout: '', stderr: '' }
+        }
+        const permNoId = await readRemotePerm(noIdStub, '/opt/app')
+        push(
+          '读不到 id 时放行，不误禁',
+          permNoId.access.unknown === true && permNoId.access.canChmod === true,
+          JSON.stringify(permNoId.access)
+        )
 
         await js(
           `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
@@ -3877,6 +5425,98 @@ function createWindow(): void {
           `document.querySelector('.props')?.closest('.el-dialog')?.querySelector('.el-dialog__footer .el-button')?.click()`
         )
         await wait(400)
+
+        // ---- 权限弹窗：右键「权限与属主…」，勾选框要和 644 对得上，改完要真的落到服务器 ----
+        await js(`(() => {
+          const pane = document.querySelectorAll('.fm .pane')[1]
+          const row = [...(pane?.querySelectorAll('.rows .row') || [])].find((r) =>
+            r.textContent.includes('f644')
+          )
+          row?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+          row?.dispatchEvent(
+            new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 620, clientY: 300 })
+          )
+          return 'ok'
+        })()`)
+        await wait(600)
+        await js(
+          `[...document.querySelectorAll('.ctx-menu .ctx-item')].find((e) => e.textContent.includes('权限与属主'))?.click()`
+        )
+        await wait(1200)
+        const pd = (await js(`(() => {
+          const dlg = document.querySelector('.perm-dialog')
+          if (!dlg) return null
+          const boxes = [...dlg.querySelectorAll('.pm-table .el-checkbox')]
+          return {
+            path: dlg.querySelector('.pm-path span')?.textContent?.trim() || '',
+            oct: dlg.querySelector('.pm-oct-input input')?.value || '',
+            text: dlg.querySelector('.pm-text')?.textContent?.trim() || '',
+            rows: dlg.querySelectorAll('.pm-table .pm-tr').length,
+            bits: boxes.map((b) => b.classList.contains('is-checked')),
+            owner: dlg.querySelector('.pm-ids .el-select input')?.value || ''
+          }
+        })()`)) as {
+          path: string
+          oct: string
+          text: string
+          rows: number
+          bits: boolean[]
+          owner: string
+        } | null
+        push(
+          '权限弹窗按 3 行 × 9 位还原 644',
+          !!pd &&
+            pd.rows === 4 &&
+            pd.bits.length === 9 &&
+            pd.oct === '644' &&
+            pd.text === 'rw-r--r--' &&
+            pd.path.endsWith('/f644'),
+          pd ? `${pd.path} ${pd.oct} ${pd.text} ${pd.bits.map((b) => (b ? 1 : 0)).join('')}` : '没打开'
+        )
+
+        // 只读提示条只在「非 root」时出现；root 登录多一条黄条只会让人以为出事了
+        const roInfo = (await js(`(() => {
+          const dlg = document.querySelector('.perm-dialog')
+          const tip = dlg?.querySelector('.pm-ro')
+          const boxes = [...(dlg?.querySelectorAll('.pm-table input[type="checkbox"]') || [])]
+          return {
+            tip: tip?.textContent?.trim() || '',
+            disabled: boxes.filter((b) => b.disabled).length,
+            total: boxes.length
+          }
+        })()`)) as { tip: string; disabled: number; total: number }
+        push(
+          '只读提示条与登录身份一致',
+          !who || (isRootUser ? !roInfo.tip : !!roInfo.tip),
+          `root=${isRootUser} 提示=${roInfo.tip ? roInfo.tip.slice(0, 44) : '无'} 禁用=${roInfo.disabled}/${roInfo.total}`
+        )
+
+        // 取消 other 的读 → 644 变 640；先看勾选框与八进制是否联动，再点应用落盘
+        // 点原生 input 而不是外层 label：label 的默认转发在 Electron 里偶尔不触发 change
+        await js(`(() => {
+          const dlg = document.querySelector('.perm-dialog')
+          dlg?.querySelectorAll('.pm-table input[type="checkbox"]')[6]?.click()
+          return 'ok'
+        })()`)
+        await wait(400)
+        const octAfter = (await js(
+          `document.querySelector('.perm-dialog .pm-oct-input input')?.value || ''`
+        )) as string
+        push('取消勾选后八进制同步', octAfter === '640', octAfter || '空')
+
+        await js(
+          `document.querySelector('.perm-dialog .el-dialog__footer .el-button--primary')?.click()`
+        )
+        await wait(1500)
+        const afterStat = (await ssh.exec(sid, `stat -c '%a' '${dir}/f644'`)).stdout.trim()
+        push('应用后服务器上的权限真的变了', afterStat === '640', afterStat || '读不到')
+        await ssh.exec(sid, `chmod 644 '${dir}/f644'`)
+        await shot('thshell-perm-dialog.png')
+        await js(
+          `document.querySelector('.perm-dialog .el-dialog__footer .el-button')?.click()`
+        )
+        await wait(400)
+
         await ssh.exec(sid, `rm -rf ${dir}`)
 
         let failed = 0
@@ -3959,7 +5599,40 @@ function createWindow(): void {
           'SHELL=/bin/sh',
           '17 * * * * root cd / && run-parts --report /etc/cron.hourly',
           '###SRC:f:/etc/cron.d/sysstat',
-          '10 0 * * * root /usr/lib64/sa/sa1 600 6 &'
+          '10 0 * * * root /usr/lib64/sa/sa1 600 6 &',
+          // 防火墙：firewalld 在跑，ufw 装了但停着，nft/ipt 是它的底座
+          '@@FW@@',
+          '###FW:firewalld',
+          'running',
+          '###FW:zone',
+          'public',
+          '###FW:list',
+          'public (active)',
+          '  target: default',
+          '  interfaces: eth0',
+          '  services: ssh dhcpv6-client',
+          '  ports: 8080/tcp 443/tcp',
+          '  rich rules:',
+          '  rule family="ipv4" source address="10.0.0.0/8" service name="mysql" accept',
+          '###FW:ufw',
+          'Status: inactive',
+          '###FW:nft',
+          'table inet firewalld {',
+          '37',
+          '###FW:ipt',
+          '-P INPUT ACCEPT',
+          '92',
+          // 监听端口 + docker + sshd：用于「在监听但没放通」的对照
+          '###FW:listen',
+          'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*',
+          'LISTEN 0 511 0.0.0.0:80 0.0.0.0:*',
+          'LISTEN 0 511 0.0.0.0:8080 0.0.0.0:*',
+          'LISTEN 0 511 [::]:9090 [::]:*',
+          'LISTEN 0 244 127.0.0.1:5432 0.0.0.0:*',
+          '###FW:dockerd',
+          'yes',
+          '###FW:ssh',
+          'Port 2222'
         ].join('\n')
 
         const fakeExec = async () => ({ code: 0, stdout: canned, stderr: '' })
@@ -4010,15 +5683,166 @@ function createWindow(): void {
           ],
           [
             '定时任务：@reboot 特殊表达式',
-            s?.cronJobs.some((j) => j.schedule === '@reboot' && j.command.includes('agentd')),
+            s?.cronJobs.some((j) => j.schedule === '@reboot' && j.command.includes('agentd')) ??
+              false,
             ''
           ],
           [
             '定时任务：cron.d 命令原样保留',
             s?.cronJobs.find((j) => j.source === '/etc/cron.d/sysstat')?.command === '/usr/lib64/sa/sa1 600 6 &',
             s?.cronJobs.find((j) => j.source === '/etc/cron.d/sysstat')?.command ?? '空'
-          ]
+          ],
+          /* ---- 防火墙：canned 里 firewalld 在跑，ufw 装了但停着 ---- */
+          [
+            '防火墙：firewalld 在跑时选它',
+            s?.firewall.backend === 'firewalld' && s?.firewall.active === true,
+            `${s?.firewall.backend}/${s?.firewall.active}`
+          ],
+          [
+            '防火墙：默认区域',
+            s?.firewall.zone === 'public',
+            s?.firewall.zone || '空'
+          ],
+          [
+            '防火墙：放通服务与端口分开取',
+            (s?.firewall.services ?? []).includes('ssh') &&
+              (s?.firewall.ports ?? []).includes('8080/tcp') &&
+              (s?.firewall.ports ?? []).includes('443/tcp'),
+            `服务 ${(s?.firewall.services ?? []).join(',')} / 端口 ${(s?.firewall.ports ?? []).join(',')}`
+          ],
+          [
+            '防火墙：富规则进明细',
+            (s?.firewall.rules ?? []).some((r) => r.includes('mysql')),
+            (s?.firewall.rules ?? []).join(' | ') || '空'
+          ],
+          [
+            '防火墙：装了没跑的前端进 others',
+            (s?.firewall.others ?? []).includes('ufw'),
+            (s?.firewall.others ?? []).join(',') || '空'
+          ],
+          [
+            // target: default 是「未匹配即拒」，只有 ACCEPT 才是全放通 —— 认反了会把
+            // 一台正常的机器报成「入站默认放通」，等于制造假警报
+            '防火墙：zone target default 判为默认拒绝',
+            s?.firewall.inboundDefault === 'deny',
+            s?.firewall.inboundDefault ?? '空'
+          ],
+          [
+            '防火墙：服务名后面补端口',
+            (s?.firewall.entries ?? []).some((e) => e.target === 'ssh (22/tcp)' && e.kind === 'service'),
+            (s?.firewall.entries ?? []).map((e) => e.target).join(',')
+          ],
+          [
+            '防火墙：富规则拆出动作与来源',
+            (s?.firewall.entries ?? []).some(
+              (e) => e.kind === 'rich' && e.action === 'allow' && e.from === '10.0.0.0/8'
+            ),
+            (s?.firewall.entries ?? []).filter((e) => e.kind === 'rich').map((e) => `${e.from}>${e.target}`).join(',')
+          ],
+          [
+            '防火墙：监听端口排除只听回环的',
+            (s?.firewall.listening ?? []).join(',') === '22,80,8080,9090',
+            (s?.firewall.listening ?? []).join(',')
+          ],
+          [
+            '防火墙：在监听但未放通的算得出来',
+            (s?.firewall.unopened ?? []).join(',') === '80,9090',
+            (s?.firewall.unopened ?? []).join(',')
+          ],
+          ['防火墙：docker socket 判为在跑', s?.firewall.docker === true, `${s?.firewall.docker}`],
+          ['防火墙：sshd 端口从配置读', s?.firewall.sshPort === 2222, `${s?.firewall.sshPort}`]
         ]
+
+        /* 防火墙其余分支：ufw 启用、非 root 读不到、四种都没装 */
+        const fwUfw = parseFirewall(
+          [
+            '###FW:ufw',
+            'Status: active',
+            'Default: deny (incoming), allow (outgoing), disabled (routed)',
+            'To                         Action      From',
+            '--                         ------      ----',
+            '22/tcp                     ALLOW IN    Anywhere',
+            'OpenSSH                    ALLOW IN    Anywhere',
+            'Anywhere on 3306/tcp       ALLOW IN    Anywhere'
+          ].join('\n')
+        )
+        checks.push(['防火墙：ufw 启用时选 ufw', fwUfw.backend === 'ufw' && fwUfw.active, fwUfw.state])
+        checks.push([
+          '防火墙：ufw 默认策略排在规则第一条',
+          (fwUfw.rules[0] ?? '').startsWith('默认策略'),
+          fwUfw.rules[0] ?? '空'
+        ])
+        checks.push([
+          '防火墙：ufw 的 profile 算服务、端口算端口',
+          fwUfw.services.includes('OpenSSH') && fwUfw.ports.includes('22/tcp') && fwUfw.ports.includes('3306/tcp'),
+          `服务 ${fwUfw.services.join(',')} / 端口 ${fwUfw.ports.join(',')}`
+        ])
+        checks.push([
+          '防火墙：ufw 默认拒绝 → inboundDefault=deny',
+          fwUfw.inboundDefault === 'deny',
+          fwUfw.inboundDefault
+        ])
+        checks.push([
+          '防火墙：ufw 的 Anywhere 来源归一成空串',
+          (fwUfw.entries.find((e) => e.target === '22/tcp')?.from ?? 'x') === '',
+          (fwUfw.entries.find((e) => e.target === '22/tcp')?.from ?? 'x') || '空'
+        ])
+        checks.push([
+          '防火墙：ufw profile 也补端口',
+          (fwUfw.entries ?? []).some((e) => e.target === 'OpenSSH (22/tcp)'),
+          (fwUfw.entries ?? []).map((e) => e.target).join(',')
+        ])
+
+        // 默认放通是个必须认出来的反例：default: allow incoming 时规则列表只是个例外清单
+        const fwOpen = parseFirewall(
+          [
+            '###FW:ufw',
+            'Status: active',
+            'Default: allow (incoming), deny (outgoing), disabled (routed)',
+            '22/tcp                     ALLOW IN    Anywhere'
+          ].join('\n')
+        )
+        checks.push([
+          '防火墙：ufw 默认放通能认出来',
+          fwOpen.inboundDefault === 'allow',
+          fwOpen.inboundDefault
+        ])
+
+        // 停用的 firewalld 也要算出「启用后会断的端口」—— 这一步算错，界面上就少一次
+        // 事前的提醒，运维按一次启用就把 80/8080 关了
+        const fwStopped = parseFirewall(
+          [
+            '###FW:firewalld',
+            'not running',
+            '###FW:list',
+            'public (active)',
+            '  target: default',
+            '  services: ssh',
+            '  ports: ',
+            '###FW:listen',
+            'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*',
+            'LISTEN 0 511 0.0.0.0:80 0.0.0.0:*',
+            '###FW:ssh',
+            'Port 22'
+          ].join('\n')
+        )
+        checks.push([
+          '防火墙：停用时仍预警启用后会断的端口',
+          !fwStopped.active && fwStopped.unopened.join(',') === '80',
+          `${fwStopped.active} / ${fwStopped.unopened.join(',')}`
+        ])
+
+        const fwDenied = parseFirewall(
+          ['###FW:ipt', 'iptables v1.8.4: Permission denied (you must be root)', '0'].join('\n')
+        )
+        checks.push([
+          '防火墙：非 root 读不到 iptables 时标 denied',
+          fwDenied.backend === 'iptables' && fwDenied.denied,
+          `${fwDenied.backend}/${fwDenied.denied}`
+        ])
+
+        const fwNone = parseFirewall('')
+        checks.push(['防火墙：四种都没装时 backend=none', fwNone.backend === 'none' && !fwNone.active, fwNone.backend])
 
         /**
          * 未挂载磁盘的筛选规则：已挂载的、loop/sr0、以及"上面有分区但自己没文件系统的整盘"
@@ -4708,11 +6532,46 @@ function createWindow(): void {
           await serviceAction(traceExec, 'smoke-svc', 'nginx.service; rm -rf /', 'stop')
         } catch (err) {
           nameErr = err instanceof Error ? err.message : String(err)
-        }
-        push(
+        }        push(
           '非法服务名在发命令之前就被拦住',
           nameErr.includes('非法') && sent.length === guardBefore,
           `${nameErr} / 多发 ${sent.length - guardBefore} 条`
+        )
+
+        /* ---- 远端脚本一律交给 /bin/sh，别让 csh / fish 去解析 ---- */
+        const wrappedQuote = shWrap(`stat -c '%a' -- '/a b'`)
+        push(
+          '脚本包 /bin/sh -c，登录 shell 不是 sh 也能跑',
+          shWrap('echo hi') === `/bin/sh -c 'echo hi'` &&
+            wrappedQuote.startsWith("/bin/sh -c '") &&
+            wrappedQuote.endsWith("'") &&
+            wrappedQuote.includes(`'\\''`),
+          wrappedQuote
+        )
+        push(
+          'sudo -n 在授权密码后改写成 sudo -S（密码走 stdin）',
+          withPassword("sudo -n systemctl start 'x.service'") === `sudo -S -p "" systemctl start 'x.service'` &&
+            withPassword('export A=1; sudo -n true') === 'export A=1; sudo -S -p "" true' &&
+            withPassword('echo sudo is fine') === 'echo sudo is fine',
+          withPassword('export A=1; sudo -n true')
+        )
+
+        /* ---- 开机自启：enable / disable 与启动/停止是两件事 ---- */
+        rc = '0'
+        const bootBefore = sent.length
+        const bootOn = await serviceAction(traceExec, 'smoke-svc', 'nginx.service', 'enable')
+        const bootOff = await serviceAction(traceExec, 'smoke-svc', 'nginx.service', 'disable')
+        const bootCmds = sent
+          .slice(bootBefore)
+          .filter((c) => c.includes('systemctl'))
+          .map((c) => c.replace('sudo -n ', ''))
+        push(
+          '开机自启：enable / disable 走 systemctl，回执是中文',
+          bootCmds[0]?.includes("systemctl enable 'nginx.service'") === true &&
+            bootCmds[1]?.includes("systemctl disable 'nginx.service'") === true &&
+            bootOn.includes('已设为开机自启') &&
+            bootOff.includes('已取消开机自启'),
+          bootCmds.map((c) => c.slice(0, 40)).join(' | ')
         )
 
         clearServiceState('smoke-svc')
@@ -4956,6 +6815,50 @@ function createWindow(): void {
             act?.labels.join(' / ') ?? ''
           )
 
+          /* ---- sudo 授权入口：非 root 机器的救命按钮；root 会话必须整颗藏掉 ---- */
+          const sudoSid = (await js(
+            `window.__store?.tabs.find((t) => t.sessionId)?.sessionId || ''`
+          )) as string
+          const sudoUid = sudoSid
+            ? ((await js(
+                `window.api.ssh.exec(${JSON.stringify(sudoSid)}, 'id -u').then((r) => r.stdout.trim()).catch(() => '')`
+              )) as string)
+            : ''
+          const sudoIsRoot = sudoUid === '0'
+          const hasSudoBtn = (await js(`!!document.querySelector('.sudo-btn')`)) === true
+          if (sudoIsRoot) {
+            // 天天登录 root 的机器上，这颗按钮就是噪音：点进去只有一句「当前账号就是 root」
+            push('root 会话不显示「提权」按钮', !hasSudoBtn, `uid=${sudoUid} btn=${hasSudoBtn}`)
+          } else {
+            await js(`document.querySelector('.sudo-btn')?.click()`)
+            await wait(500)
+            const sudoUi = (await js(`(() => {
+              const dlg = document.querySelector('.sudo-dialog')
+              if (!dlg) return null
+              return {
+                input: !!dlg.querySelector('input[type=password]'),
+                submit: [...dlg.querySelectorAll('button')].some((b) => b.textContent.trim() === '授权')
+              }
+            })()`)) as { input: boolean; submit: boolean } | null
+            push(
+              '非 root 机器有「提权」入口，弹窗能开且有密码框',
+              hasSudoBtn && !!sudoUi?.input && !!sudoUi?.submit,
+              JSON.stringify({ uid: sudoUid, hasSudoBtn, sudoUi })
+            )
+            // 空密码提交：必须在前端就拦住，别把空串发给远端去跑 sudo -v
+            await js(
+              `[...document.querySelectorAll('.sudo-dialog button')].find((b) => b.textContent.trim() === '授权')?.click()`
+            )
+            await wait(300)
+            const sudoErr = (await js(
+              `document.querySelector('.sudo-dialog .sd-err')?.textContent ?? ''`
+            )) as string
+            push('授权弹窗空密码给出提示', sudoErr.includes('请输入密码'), sudoErr)
+            await shot('thshell-sudo.png')
+            await js(`document.querySelector('.sudo-dialog .el-dialog__headerbtn')?.click()`)
+            await wait(300)
+          }
+
           /*
            * 悬停显形的验证必须走真实鼠标输入。
            * CSS :hover 不会被 dispatchEvent 造出来的合成事件触发，
@@ -5067,6 +6970,33 @@ function createWindow(): void {
             '搜索能过滤且清空后恢复',
             !!searched && searched.zero === 0 && searched.empty.includes('zzz') && searched.back > 5,
             JSON.stringify(searched)
+          )
+
+          /* 开机自启开关：只有 enabled / disabled 该渲染成可点胶囊，
+           * static / indirect / masked 保持纯文字 —— 那些 enable 会直接报错，不能给人可点的错觉 */
+          const bootCells = (await js(`(() => {
+            const rows = [...document.querySelectorAll('.svc .row')]
+            const btn = rows.filter((r) => r.querySelector('.boot-btn'))
+            const texts = [...new Set(btn.map((r) => (r.querySelector('.boot-btn')?.textContent || '').trim()))]
+            const stat = rows.filter((r) => !r.querySelector('.boot-btn') && r.querySelector('.boot'))
+            return {
+              buttons: btn.length,
+              texts,
+              plain: stat.length,
+              // 可点的必须带边框，否则跟纯状态文字分不出来
+              bordered: btn.every((r) => {
+                const s = getComputedStyle(r.querySelector('.boot-btn'))
+                return s.borderTopWidth !== '0px' && s.cursor === 'pointer'
+              })
+            }
+          })()`)) as { buttons: number; texts: string[]; plain: number; bordered: boolean }
+          const onlyToggleable = bootCells.texts.every((t) =>
+            ['开机自启', '手动', '临时启用'].includes(t)
+          )
+          push(
+            '开机列只有 enabled/disabled 渲染成可点胶囊',
+            bootCells.buttons > 0 && onlyToggleable && bootCells.bordered,
+            JSON.stringify(bootCells)
           )
 
           await wait(300)
@@ -5224,1833 +7154,6 @@ function createWindow(): void {
         return
       }
 
-      // edit 模式：双击文件进内置编辑器（本地 + 远程），验证"能编辑的判断、读、改、存"整条链路。
-      // 用真实的临时目录和 /etc 下的真文件，别拿假数据糊过去 —— 读写落到磁盘才算数。
-      if (mode === 'edit') {
-        await wait(1500)
-
-        const dir = path.join(os.tmpdir(), 'thshell-edit-smoke')
-        fs.rmSync(dir, { recursive: true, force: true })
-        fs.mkdirSync(dir, { recursive: true })
-        const textFile = path.join(dir, 'conf.txt')
-        const binFile = path.join(dir, 'blob.bin')
-        fs.writeFileSync(textFile, 'server {\n  listen 80;\n}\n', 'utf-8')
-        // 头几个字节就给 NUL，模拟"扩展名看不出来但确实是二进制"的文件
-        fs.writeFileSync(binFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x01, 0x02]))
-
-        await js(
-          `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
-        )
-        await wait(5000)
-        await js(
-          `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('文件'))?.click()`
-        )
-        await wait(1800)
-
-        /** 把某一栏切到指定目录：路径输入框是 v-model，得先派发 input 再回车 */
-        const goto = (pane: number, target: string) =>
-          js(`(() => {
-            const el = document.querySelectorAll('.fm .pane')[${pane}]?.querySelector('.path-input')
-            if (!el) return 'no-input'
-            el.value = ${JSON.stringify(target)}
-            el.dispatchEvent(new Event('input', { bubbles: true }))
-            el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
-            return 'ok'
-          })()`)
-
-        const dblclickRow = (pane: number, name: string) =>
-          js(`(() => {
-            const rows = document.querySelectorAll('.fm .pane')[${pane}]?.querySelectorAll('.rows .row') || []
-            const row = [...rows].find((r) => r.textContent.includes(${JSON.stringify(name)}))
-            if (!row) return 'no-row'
-            row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
-            return 'ok'
-          })()`)
-
-        const editorState = () =>
-          js(`(() => {
-            const dlg = document.querySelector('.edit-dialog')
-            if (!dlg) return null
-            // 编辑器换成 CodeMirror 之后没有 textarea 了，内容在 .cm-line 里
-            const lines = [...dlg.querySelectorAll('.cm-line')].map((l) => l.textContent)
-            // el-dialog 关掉后外壳可能还留在 DOM 里（display:none），不能只看节点在不在
-            const overlay = dlg.closest('.el-overlay') || dlg
-            const open =
-              getComputedStyle(overlay).display !== 'none' && overlay.getBoundingClientRect().height > 0
-            return {
-              open,
-              badge: dlg.querySelector('.edit-badge')?.textContent.trim() || '',
-              name: dlg.querySelector('.edit-name')?.textContent.trim() || '',
-              value: lines.join('\\n'),
-              dirty: !!dlg.querySelector('.edit-dirty'),
-              saveDisabled: !!dlg.querySelector('.el-button--primary')?.disabled
-            }
-          })()`) as Promise<{
-          open: boolean
-          badge: string
-          name: string
-          value: string
-          dirty: boolean
-          saveDisabled: boolean
-        } | null>
-
-        const checks: [string, boolean, string][] = []
-
-        // ---------- 本地：双击文本文件 → 编辑器 ----------
-        await goto(0, dir)
-        await wait(900)
-        const openLocal = await dblclickRow(0, 'conf.txt')
-        await wait(700)
-        let st = await editorState()
-        checks.push(['双击本地文本文件', openLocal === 'ok' && !!st, openLocal])
-        checks.push(['弹窗标为「本地」', st?.badge === '本地', st?.badge || '无'])
-        checks.push(['文件名正确', st?.name === 'conf.txt', st?.name || '无'])
-        checks.push(['读到了内容', (st?.value || '').includes('listen 80'), (st?.value || '').slice(0, 24)])
-        checks.push(['初始不算脏', st?.dirty === false, ''])
-        checks.push(['未改动时保存按钮禁用', st?.saveDisabled === true, ''])
-
-        // ---------- 改内容 → 脏 → 保存 → 落盘 ----------
-        /**
-         * 往 CodeMirror 里插入文本。
-         * 不能再直接改 value（contenteditable 没有 value），走 DOM 层插入：
-         * 先把选区折叠到文末，再 execCommand('insertText')。CM6 用 DOM 观察器接管浏览器输入，
-         * 这样插进去的字对它来说就是一次正常编辑，会走 onUpdate → v-model 更新。
-         */
-        const typeIntoEditor = (text: string) =>
-          js(`(() => {
-            const cm = document.querySelector('.edit-dialog .cm-content')
-            if (!cm) return 'no-cm'
-            cm.focus()
-            const sel = window.getSelection()
-            const range = document.createRange()
-            range.selectNodeContents(cm)
-            range.collapse(false)
-            sel.removeAllRanges()
-            sel.addRange(range)
-            return document.execCommand('insertText', false, ${JSON.stringify(text)}) ? 'ok' : 'exec-failed'
-          })()`)
-
-        mainWindow!.focus()
-        const typed = await typeIntoEditor('\n// patched by smoke')
-        await wait(400)
-        st = await editorState()
-        checks.push(['改动后标记未保存', st?.dirty === true, `type=${typed}`])
-        checks.push(['改动后保存按钮可用', st?.saveDisabled === false, ''])
-        await wait(300)
-        await shot('thshell-editor-dirty.png')
-
-        await js(
-          `document.querySelector('.edit-dialog .el-button--primary')?.click()`
-        )
-        await wait(1200)
-        const saved = fs.readFileSync(textFile, 'utf-8')
-        checks.push(['保存写回磁盘', saved.includes('patched by smoke'), JSON.stringify(saved.slice(-24))])
-        st = await editorState()
-        checks.push(['保存后弹窗仍开着', st?.open === true, ''])
-        checks.push(['保存后脏标记清掉', st?.dirty === false, ''])
-
-        const closeHit = await js(
-          `(() => {
-            const btn = [...document.querySelectorAll('.edit-dialog .el-button')]
-              .find((b) => b.textContent.includes('关闭'))
-            if (!btn) return 'no-btn'
-            btn.click()
-            return 'ok'
-          })()`
-        )
-        // 弹窗有淡出动画，关掉之后 DOM 还会留一小会儿；轮询到它真消失再断言
-        let closedOk = false
-        for (let i = 0; i < 20; i++) {
-          const state = await editorState()
-          if (state === null || state.open === false) {
-            closedOk = true
-            break
-          }
-          await wait(100)
-        }
-        if (!closedOk) {
-          const dump = await js(`(() => {
-            const box = document.querySelector('.el-message-box')
-            const dlg = document.querySelector('.edit-dialog')
-            return JSON.stringify({
-              box: box ? box.textContent.trim().slice(0, 40) : '',
-              dialog: dlg ? dlg.className : 'gone',
-              overlay: dlg?.closest('.el-overlay') ? getComputedStyle(dlg.closest('.el-overlay')).display : ''
-            })
-          })()`)
-          console.log(`[smoke] 关闭失败诊断: hit=${closeHit} ${dump}`)
-        }
-        checks.push(['关闭编辑器', closedOk, ''])
-
-        // ---------- 二进制：右键没有「在编辑器中打开」，直接读也会被主进程挡掉 ----------
-        const rightClickRow = (name: string) =>
-          js(`(() => {
-            const rows = document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row') || []
-            const row = [...rows].find((r) => r.textContent.includes(${JSON.stringify(name)}))
-            if (!row) return 'no-row'
-            const r = row.getBoundingClientRect()
-            row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 20, clientY: r.top + 8 }))
-            return 'ok'
-          })()`)
-
-        const menuText = () =>
-          js(`JSON.stringify([...document.querySelectorAll('.ctx-menu .ctx-item')].map((e) => e.textContent.trim()))`)
-
-        await rightClickRow('conf.txt')
-        await wait(400)
-        checks.push(['文本文件有「在编辑器中打开」', String(await menuText()).includes('在编辑器中打开'), ''])
-        await js(`document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`)
-        await wait(200)
-
-        await rightClickRow('blob.bin')
-        await wait(400)
-        const binMenu = await menuText()
-        checks.push(['二进制文件不给「编辑器打开」', !String(binMenu).includes('在编辑器中打开'), String(binMenu).slice(0, 60)])
-        // 文件右键菜单是监听 mousedown(capture) 关的，派发 click 关不掉，别搞错事件类型
-        await js(`document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`)
-        await wait(200)
-
-        const binRead = await js(
-          `window.api.local.readFile(${JSON.stringify(binFile)}).then(() => 'read-ok').catch((e) => String(e.message || e))`
-        )
-        checks.push(['主进程挡住二进制', String(binRead).includes('文本文件'), String(binRead).slice(0, 40)])
-
-        // ---------- 远程：双击 /etc/hosts → 编辑器 ----------
-        await goto(1, '/etc')
-        await wait(1600)
-        const openRemote = await dblclickRow(1, 'hosts')
-        await wait(1000)
-        st = await editorState()
-        checks.push(['双击远程文本文件', openRemote === 'ok' && !!st, openRemote])
-        checks.push(['弹窗标为「远程」', st?.badge === '远程', st?.badge || '无'])
-        checks.push(['远程内容非空', (st?.value || '').length > 0, `${(st?.value || '').length} 字符`])
-        checks.push(['远程未改动时保存禁用', st?.saveDisabled === true, ''])
-        await wait(300)
-        await shot('thshell-editor.png')
-
-        /* 窗口态：编辑器正文是 CodeMirror，"最大化"必须真的把编辑器拉高 ——
-           只是外壳变大、里面还是 58vh 的话，这功能等于没做（图片预览那边踩过一次） */
-        const readBox = `(() => {
-          const dlg = document.querySelector('.edit-dialog')
-          if (!dlg) return null
-          const r = dlg.getBoundingClientRect()
-          const cm = dlg.querySelector('.cm-editor')
-          const body = dlg.querySelector('.el-dialog__body')
-          return {
-            vh: window.innerHeight,
-            h: Math.round(r.height),
-            bottom: Math.round(r.bottom),
-            cmH: cm ? Math.round(cm.getBoundingClientRect().height) : 0,
-            bodyShown: !!body && getComputedStyle(body).display !== 'none',
-            lines: dlg.querySelectorAll('.cm-line').length,
-            btns: dlg.querySelectorAll('.win-ctl .wc').length
-          }
-        })()`
-        type EditBox = {
-          vh: number
-          h: number
-          bottom: number
-          cmH: number
-          bodyShown: boolean
-          lines: number
-          btns: number
-        }
-        const clickEditWin = (title: string) =>
-          js(
-            `[...document.querySelectorAll('.edit-dialog .win-ctl .wc')].find((b) => (b.getAttribute('title') || '').startsWith(${JSON.stringify(
-              title
-            )}))?.click()`
-          )
-
-        const eb0 = (await js(readBox)) as EditBox | null
-        checks.push(['编辑器标题栏也有三颗窗口按钮', eb0?.btns === 3, `${eb0?.btns} 颗`])
-
-        await clickEditWin('最大化')
-        await wait(600)
-        const ebMax = (await js(readBox)) as EditBox | null
-        checks.push([
-          '编辑器最大化后外壳铺满',
-          !!ebMax && !!eb0 && ebMax.h > eb0.h + 40,
-          `${eb0?.h} → ${ebMax?.h}px`
-        ])
-        checks.push([
-          '最大化后编辑器本体跟着长高',
-          !!ebMax && !!eb0 && ebMax.cmH > eb0.cmH + 60,
-          `${eb0?.cmH} → ${ebMax?.cmH}px`
-        ])
-        checks.push(['最大化后底边没出屏', !!ebMax && ebMax.bottom <= ebMax.vh, `底边 ${ebMax?.bottom} / ${ebMax?.vh}`])
-
-        await clickEditWin('最小化')
-        await wait(500)
-        const ebMin = (await js(readBox)) as EditBox | null
-        checks.push([
-          '编辑器最小化也收成一条',
-          !!ebMin && ebMin.h <= 44 && !ebMin.bodyShown,
-          `高 ${ebMin?.h}px`
-        ])
-
-        await js(`document.querySelector('.edit-dialog .edit-head.min')?.click()`)
-        await wait(500)
-        const ebBack = (await js(readBox)) as EditBox | null
-        checks.push([
-          '展开回来编辑器内容还在（没被销毁重建）',
-          !!ebBack && !!eb0 && ebBack.h > 200 && ebBack.bodyShown && ebBack.lines === eb0.lines,
-          `高 ${ebBack?.h}px，${ebBack?.lines} 行`
-        ])
-
-        let failed = 0
-        for (const [name, ok, detail] of checks) {
-          if (!ok) failed += 1
-          console.log(`[smoke] ${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ': ' + detail : ''}`)
-        }
-        console.log(`[smoke] edit ${failed ? failed + ' 项失败' : '全部通过'}`)
-
-        fs.rmSync(dir, { recursive: true, force: true })
-        finish()
-        return
-      }
-
-      // text 模式：文本编码的读写往返。
-      // 起因是"Windows 上的 .ini 打不开"：UTF-16 文件的 ASCII 部分每隔一个字节就是 0x00，
-      // 被 looksBinary 当成二进制挡掉了。这里按字节验，别只验"能打开"——
-      // 保存时写错编码等于把文件写坏，比打不开更糟。
-      if (mode === 'text') {
-        await wait(1200)
-
-        const dir = path.join(os.tmpdir(), 'thshell-text-smoke')
-        fs.rmSync(dir, { recursive: true, force: true })
-        fs.mkdirSync(dir, { recursive: true })
-
-        const cjk = '[server]\n端口 = 8080\n名称 = 测试机\n'
-        const winIni = path.join(dir, 'win.ini')
-        const plainIni = path.join(dir, 'plain.ini')
-        const bom8Ini = path.join(dir, 'bom8.ini')
-        const noBom16 = path.join(dir, 'nobom.ini')
-        const blobIni = path.join(dir, 'blob.ini')
-
-        // UTF-16 LE + BOM：记事本"Unicode"另存出来的 .ini 就长这样
-        fs.writeFileSync(winIni, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(cjk, 'utf16le')]))
-        fs.writeFileSync(plainIni, cjk, 'utf-8')
-        fs.writeFileSync(bom8Ini, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(cjk, 'utf-8')]))
-        // 不带 BOM 的 UTF-16：我们不猜，仍按二进制挡下（记录这条边界）
-        fs.writeFileSync(noBom16, Buffer.from(cjk, 'utf16le'))
-        // 扩展名叫 .ini 但内容是二进制：白名单放行 ≠ 内容放行
-        fs.writeFileSync(blobIni, Buffer.from([0x00, 0x01, 0x02, 0x50, 0x4b, 0x00, 0x00]))
-
-        const checks: [string, boolean, string][] = []
-        const push = (name: string, ok: boolean, detail = '') => checks.push([name, ok, detail])
-        const tryRead = (p: string) => {
-          try {
-            return readLocalFile(p)
-          } catch (err) {
-            return { content: `__throw__${(err as Error).message}`, encoding: 'utf-8', bom: false } as any
-          }
-        }
-
-        const w = tryRead(winIni)
-        push('UTF-16 ini 能读出来', w.content === cjk, w.content.startsWith('__throw__') ? w.content : '')
-        push('识别为 utf-16le', w.encoding === 'utf-16le', w.encoding)
-        push('记下了 BOM', w.bom === true, `${w.bom}`)
-
-        // 原编码写回：多加一行，再按字节核
-        writeLocalFile(winIni, cjk + '刚才改过 = 是\n', 'utf-16le', true)
-        const back = fs.readFileSync(winIni)
-        push(
-          '写回仍是 UTF-16LE + BOM',
-          back[0] === 0xff && back[1] === 0xfe && back.subarray(2).toString('utf16le') === cjk + '刚才改过 = 是\n',
-          `头两字节 ${back[0]?.toString(16)} ${back[1]?.toString(16)}`
-        )
-        // 关键：不能混进 UTF-8 的字节序列，否则读它的老程序整份乱码
-        push('没写成 UTF-8', !back.includes(Buffer.from('端口', 'utf-8')), '')
-
-        const b8 = tryRead(bom8Ini)
-        push('UTF-8 BOM 去掉了', b8.content === cjk && b8.bom === true, `${b8.bom}`)
-        writeLocalFile(bom8Ini, cjk, 'utf-8', true)
-        const b8back = fs.readFileSync(bom8Ini)
-        push(
-          'UTF-8 BOM 写回时补回',
-          b8back[0] === 0xef && b8back[1] === 0xbb && b8back[2] === 0xbf,
-          b8back.subarray(0, 3).toString('hex')
-        )
-
-        const pl = tryRead(plainIni)
-        push('普通 UTF-8 照常', pl.content === cjk && pl.bom === false && pl.encoding === 'utf-8', pl.encoding)
-        writeLocalFile(plainIni, 'x = 1\n')
-        push('默认写回不带 BOM', fs.readFileSync(plainIni)[0] === 0x78, '')
-
-        const blob = tryRead(blobIni)
-        push('真二进制仍被挡住', blob.content.startsWith('__throw__') && blob.content.includes('文本文件'), blob.content.slice(0, 24))
-        const nb = tryRead(noBom16)
-        push(
-          '无 BOM 的 UTF-16 仍判二进制',
-          nb.content.startsWith('__throw__') && nb.content.includes('文本文件'),
-          '宁可打不开也不猜错编码'
-        )
-
-        // ---------- 体积上限：旧上限是 5MB，现在放到 20MB ----------
-        // 6MB 正好卡在"以前打不开、现在能打开"的区间，拿它当判据最直接。
-        // 用 .txt 不用 .log：.log 现在双击走只读日志查看器（那条链路由 log 模式单独验），
-        // 这里要验的是"大号普通文本挂在 CodeMirror 里到底卡不卡"。
-        const bigLog = path.join(dir, 'big.txt')
-        const hugeLog = path.join(dir, 'huge.txt')
-        fs.writeFileSync(bigLog, 'line of log content 0123456789 abcdef\n'.repeat(160000))
-        fs.writeFileSync(hugeLog, Buffer.alloc(25 * 1024 * 1024, 0x41))
-        const bigStat = fs.statSync(bigLog).size
-        const bigRead = tryRead(bigLog)
-        push(
-          `6MB（${Math.round(bigStat / 1024 / 1024)}MB）能读`,
-          !bigRead.content.startsWith('__throw__') && bigRead.content.length > 5 * 1024 * 1024,
-          `${bigRead.content.length} 字符`
-        )
-        const huge = tryRead(hugeLog)
-        push(
-          '超 20MB 仍拒绝',
-          huge.content.startsWith('__throw__') && huge.content.includes('20MB'),
-          huge.content.replace('__throw__', '').slice(0, 30)
-        )
-
-        // ---------- 界面上真的双击一次 .ini ----------
-        await js(
-          `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
-        )
-        await wait(5000)
-        await js(
-          `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('文件'))?.click()`
-        )
-        await wait(1800)
-        await js(`(() => {
-          const el = document.querySelectorAll('.fm .pane')[0]?.querySelector('.path-input')
-          if (!el) return 'no-input'
-          el.value = ${JSON.stringify(dir)}
-          el.dispatchEvent(new Event('input', { bubbles: true }))
-          el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(1000)
-        const hit = await js(`(() => {
-          const rows = document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row') || []
-          const row = [...rows].find((r) => r.textContent.includes('win.ini'))
-          if (!row) return 'no-row'
-          row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(1400)
-        const ui = (await js(`(() => {
-          const dlg = document.querySelector('.edit-dialog')
-          if (!dlg) return { open: false }
-          const overlay = dlg.closest('.el-overlay') || dlg
-          const text = [...dlg.querySelectorAll('.cm-line')].map((l) => l.textContent).join('\\n')
-          return {
-            open: getComputedStyle(overlay).display !== 'none' && overlay.getBoundingClientRect().height > 0,
-            enc: dlg.querySelector('.edit-enc')?.textContent.trim() || '',
-            text
-          }
-        })()`)) as { open: boolean; enc?: string; text?: string }
-        push('双击 .ini 打开编辑器', hit === 'ok' && ui.open === true, hit)
-        push('界面标出 UTF-16 LE', ui.enc === 'UTF-16 LE', ui.enc || '没有编码标记')
-        push('编辑器内容解码正确', (ui.text || '').includes('端口 = 8080'), (ui.text || '').slice(0, 20))
-        await wait(300)
-        await shot('thshell-text-utf16.png')
-
-        // ---------- 6MB 的文件在界面里到底卡不卡 ----------
-        // 放不放开上限不能只凭"能读"，要看真挂进 CodeMirror 要多久
-        await js(`(() => {
-          const btn = [...document.querySelectorAll('.edit-dialog .el-button')].find((b) => b.textContent.includes('关闭'))
-          btn?.click()
-        })()`)
-        await wait(800)
-        const t0 = Date.now()
-        const bigHit = await js(`(() => {
-          const rows = document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row') || []
-          const row = [...rows].find((r) => r.textContent.includes('big.txt'))
-          if (!row) return 'no-row'
-          row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
-          return 'ok'
-        })()`)
-        let rendered = 0
-        for (let i = 0; i < 40 && !rendered; i += 1) {
-          await wait(250)
-          rendered = (await js(`document.querySelectorAll('.edit-dialog .cm-line').length`)) as number
-        }
-        const cost = Date.now() - t0
-        push('6MB 文件能挂进编辑器', bigHit === 'ok' && rendered > 0, `${rendered} 行已渲染`)
-        push('打开耗时在可接受范围', cost < 8000, `${cost}ms`)
-        await wait(300)
-        await shot('thshell-text-big.png')
-
-        let failed = 0
-        for (const [name, ok, detail] of checks) {
-          if (!ok) failed += 1
-          console.log(`[smoke] ${ok ? 'PASS' : 'FAIL'} ${name}${detail ? '：' + detail : ''}`)
-        }
-        console.log(`[smoke] text ${failed ? failed + ' 项失败' : '全部通过'}（${checks.length} 项）`)
-
-        fs.rmSync(dir, { recursive: true, force: true })
-        finish()
-        return
-      }
-
-      // log 模式：日志"只看末尾 N 行"这条链路。
-      // 重点不是"能不能读"，而是：几百 MB 的日志能不能秒开、给的是不是**最后**那么多行、
-      // 界面上到底有没有编辑入口（用户明确说日志不需要改）。
-      if (mode === 'log') {
-        await wait(1200)
-
-        const dir = path.join(os.tmpdir(), 'thshell-log-smoke')
-        fs.rmSync(dir, { recursive: true, force: true })
-        fs.mkdirSync(dir, { recursive: true })
-
-        const many = path.join(dir, 'many.log')
-        const short = path.join(dir, 'short.log')
-        const u16 = path.join(dir, 'u16.log')
-        const fake = path.join(dir, 'fake.log')
-        const huge = path.join(dir, 'huge.log')
-
-        const row = (n: number) => `2026-11-10 10:00:00 INFO 第 ${n} 行 请求完成`
-        fs.writeFileSync(many, Array.from({ length: 10000 }, (_, i) => row(i + 1)).join('\n') + '\n')
-        fs.writeFileSync(short, Array.from({ length: 50 }, (_, i) => row(i + 1)).join('\n') + '\n')
-        // UTF-16LE + BOM 的日志：尾巴上没有 BOM，编码只能从文件头嗅
-        fs.writeFileSync(
-          u16,
-          Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(Array.from({ length: 300 }, (_, i) => row(i + 1)).join('\r\n'), 'utf16le')])
-        )
-        // 扩展名叫 .log 的二进制：白名单放行 ≠ 内容放行
-        fs.writeFileSync(fake, Buffer.from([0x1f, 0x8b, 0x00, 0x00, 0x50, 0x4b, 0x00, 0x00]))
-        // 40MB：这个体积正是"整份读必卡"的量级
-        {
-          const fd = fs.openSync(huge, 'w')
-          const block = Buffer.from('2026-11-10 10:00:00 INFO 这是一条很长的访问日志 xxxxxxxxxxxxxxxxxxxxxxxxxxxx\n'.repeat(500))
-          for (let i = 0; i < 2200; i += 1) fs.writeSync(fd, block)
-          fs.writeSync(fd, Buffer.from('TAIL-MARKER-9527\n'))
-          fs.closeSync(fd)
-        }
-
-        const checks: [string, boolean, string][] = []
-        const push = (name: string, ok: boolean, detail = '') => checks.push([name, ok, detail])
-        const tail = async (p: string, n?: number) => {
-          try {
-            return await readLocalTail(p, n)
-          } catch (err) {
-            return { content: `__throw__${(err as Error).message}`, lines: -1, size: 0, truncated: false, encoding: 'utf-8' as const }
-          }
-        }
-        const firstOf = (t: string) => t.split('\n')[0]
-        const lastOf = (t: string) => t.split('\n').filter((l) => l !== '').pop() || ''
-
-        // ---------- 默认 200 行，且必须是「最后」200 行 ----------
-        const t200 = await tail(many)
-        push('默认给 200 行', t200.lines === 200, `${t200.lines} 行`)
-        push('是文件最后的 200 行', lastOf(t200.content).includes('第 10000 行'), lastOf(t200.content).slice(-16))
-        push('第一行是第 9801 行（10000-200+1）', firstOf(t200.content).includes('第 9801 行'), firstOf(t200.content).slice(-16))
-        push('标出前面还有内容', t200.truncated === true, `${t200.truncated}`)
-        push('文件大小没读错', t200.size === fs.statSync(many).size, `${t200.size}`)
-
-        // ---------- 行数可调 ----------
-        const t500 = await tail(many, 500)
-        push('改成 500 行就真给 500 行', t500.lines === 500, `${t500.lines} 行`)
-        push('500 行的起点也对', firstOf(t500.content).includes('第 9501 行'), firstOf(t500.content).slice(-16))
-        const t20 = await tail(many, 20)
-        push('小于 50 的行数被夹到 50', t20.lines === 50, `${t20.lines} 行`)
-
-        // ---------- 比请求短的文件：全给，且不谎称"前面还有" ----------
-        const tShort = await tail(short, 500)
-        push('短文件全给', tShort.lines === 50, `${tShort.lines} 行`)
-        push('短文件不标截断', tShort.truncated === false, `${tShort.truncated}`)
-
-        // ---------- UTF-16 日志的尾巴 ----------
-        const t16 = await tail(u16)
-        push('UTF-16 日志识别正确', t16.encoding === 'utf-16le', t16.encoding)
-        push('UTF-16 尾巴解码正确', lastOf(t16.content).includes('第 300 行'), lastOf(t16.content).slice(-14))
-
-        // ---------- 二进制护栏 ----------
-        const tFake = await tail(fake)
-        push(
-          '名字叫 .log 的二进制被挡住',
-          tFake.content.startsWith('__throw__') && tFake.content.includes('文本文件'),
-          tFake.content.replace('__throw__', '').slice(0, 24)
-        )
-
-        // ---------- 40MB：这才是日志查看器存在的理由 ----------
-        const hugeSize = fs.statSync(huge).size
-        const h0 = Date.now()
-        const tHuge = await tail(huge)
-        const hugeCost = Date.now() - h0
-        push(`大日志（${Math.round(hugeSize / 1024 / 1024)}MB）能读`, tHuge.lines === 200, `${tHuge.lines} 行`)
-        push('读到的是真末尾', lastOf(tHuge.content).includes('TAIL-MARKER-9527'), lastOf(tHuge.content))
-        // 整份读进来要几十 MB 内存 + 解码 + 挂进 CodeMirror；只读尾部只有几十 KB
-        push('大文件读尾部 < 1s', hugeCost < 1000, `${hugeCost}ms`)
-        let wholeCost = 0
-        {
-          const w0 = Date.now()
-          fs.readFileSync(huge)
-          wholeCost = Date.now() - w0
-        }
-        push('比整份读快得多', hugeCost < wholeCost, `尾部 ${hugeCost}ms vs 整份 ${wholeCost}ms`)
-
-        // ---------- 界面：双击 .log 应该进"只读日志查看器" ----------
-        await js(
-          `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
-        )
-        await wait(4000)
-        await js(
-          `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('文件'))?.click()`
-        )
-        await wait(1800)
-        await js(`(() => {
-          const el = document.querySelectorAll('.fm .pane')[0]?.querySelector('.path-input')
-          if (!el) return 'no-input'
-          el.value = ${JSON.stringify(dir)}
-          el.dispatchEvent(new Event('input', { bubbles: true }))
-          el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(1000)
-        const hit = await js(`(() => {
-          const rows = document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row') || []
-          const row = [...rows].find((r) => r.textContent.includes('many.log'))
-          if (!row) return 'no-row'
-          row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(1600)
-
-        const readDlg = () =>
-          js(`(() => {
-            const dlg = document.querySelector('.log-dialog')
-            if (!dlg) return { open: false }
-            const overlay = dlg.closest('.el-overlay') || dlg
-            const lines = [...dlg.querySelectorAll('.cm-line')].map((l) => l.textContent)
-            const scroller = dlg.querySelector('.cm-scroller')
-            const content = dlg.querySelector('.cm-content')
-            return {
-              open: getComputedStyle(overlay).display !== 'none' && overlay.getBoundingClientRect().height > 0,
-              meta: dlg.querySelector('.log-meta')?.textContent.trim() || '',
-              tag: dlg.querySelector('.log-tag')?.textContent.trim() || '',
-              cut: dlg.querySelector('.log-cut')?.textContent.trim() || '',
-              saveBtn: [...dlg.querySelectorAll('.el-button')].some((b) => b.textContent.includes('保存')),
-              editable: content?.getAttribute('contenteditable') ?? 'missing',
-              last: lines.filter((l) => l && l.trim()).pop() || '',
-              lineCount: lines.length,
-              gutter: !!dlg.querySelector('.cm-gutter'),
-              atBottom: scroller ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40 : false,
-              // 编辑器弹窗不该被打开
-              editorOpen: !!document.querySelector('.edit-dialog')
-            }
-          })()`)
-
-        let ui = (await readDlg()) as Record<string, any>
-        // 滚动这条要留出测量的时间：弹窗刚挂上时 CodeMirror 的 scrollHeight 还在长，
-        // 差值和阈值只差几像素就会偶发假失败（内容其实已经到底了）。
-        // 最多轮询 2.5 秒，一旦到底立刻停 —— 只重试一次是不够的，日志是边读边渲染的。
-        for (let i = 0; i < 5 && ui.atBottom !== true; i += 1) {
-          await wait(500)
-          ui = { ...ui, ...((await readDlg()) as Record<string, any>) }
-        }
-        push('双击 .log 打开日志查看器', hit === 'ok' && ui.open === true, hit)
-        push('走的是日志弹窗，不是编辑器', ui.editorOpen === false, ui.editorOpen ? '编辑弹窗也开了' : '')
-        push('标了「日志 · 只读」', ui.tag === '日志 · 只读', ui.tag || '没有标记')
-        push('底栏显示末尾 200 行', ui.meta.includes('末尾 200 行'), ui.meta)
-        push('标出前面还有内容', ui.cut.includes('前面还有'), ui.cut || '没有提示')
-        push('没有保存按钮', ui.saveBtn === false, ui.saveBtn ? '有保存按钮' : '')
-        push('编辑器是真只读', ui.editable === 'false', `contenteditable=${ui.editable}`)
-        // 行号从 1 开始数会让人以为那是文件真实行号（第 477 行其实是第 9977 行），日志里不要它
-        push('日志不显示行号', ui.gutter === false, ui.gutter ? '还挂着行号栏' : '')
-        push('打开就停在最新一行', ui.atBottom === true, `已渲染 ${ui.lineCount} 行，last=${String(ui.last).slice(-18)}`)
-
-        // ---------- 行数可调 ----------
-        await js(`document.querySelector('.log-dialog .log-pick .el-select__wrapper')?.click()`)
-        await wait(600)
-        await js(`(() => {
-          const items = [...document.querySelectorAll('.el-select-dropdown__item')]
-          const it = items.find((el) => el.textContent.trim() === '500 行')
-          if (!it) return 'no-item'
-          it.click()
-          return 'ok'
-        })()`)
-        await wait(1400)
-        ui = (await readDlg()) as Record<string, any>
-        push('切到 500 行后底栏跟着变', ui.meta.includes('末尾 500 行'), ui.meta)
-
-        // ---------- 实时：往文件里追加一行，自动刷新要能看见 ----------
-        // 这一条才是"实时读取"的真正含义 —— 不是打开时读一次就完了
-        await js(`document.querySelector('.log-dialog .log-bar .el-checkbox')?.click()`)
-        await wait(400)
-        fs.appendFileSync(many, '2026-11-10 10:30:00 ERROR 刚刚写进去的一行\n')
-        await wait(4500)
-        ui = (await readDlg()) as Record<string, any>
-        push('自动刷新读到了新写入的行', String(ui.last).includes('刚刚写进去的一行'), String(ui.last).slice(-22))
-
-        // ---------- 远程链路：SFTP 的 open / 定位 read / close 也要过一遍 ----------
-        // 本地的 loop 好验，远程那套"读不满要再往前翻倍"最容易出错，得真连一台机器读
-        const remote = (await js(`(async () => {
-          const sid = window.__store?.tabs.find((t) => t.sessionId)?.sessionId || ''
-          if (!sid) return { skip: true }
-          const cands = [
-            // 真日志优先：几百 KB 以上，能逼出"一个窗口不够、要往前翻倍再读"那条路
-            { p: '/var/log/messages', n: 1000, end: '' },
-            { p: '/etc/ssl/certs/ca-certificates.crt', n: 2000, end: '-----END CERTIFICATE-----' },
-            { p: '/etc/services', n: 200, end: '' },
-            { p: '/etc/hosts', n: 50, end: '' }
-          ]
-          for (const c of cands) {
-            try {
-              const r = await window.api.sftp.readTail(sid, c.p, c.n)
-              const rows = r.content.split('\\n')
-              return {
-                skip: false, path: c.p, end: c.end,
-                lines: r.lines, truncated: r.truncated, size: r.size,
-                tail: rows[rows.length - 1],
-                bad: r.content.includes('\\uFFFD')
-              }
-            } catch (e) { /* 换下一个候选文件 */ }
-          }
-          return { skip: false, error: '所有候选文件都读不了' }
-        })()`)) as Record<string, any>
-        if (remote.skip) {
-          console.log('[smoke] SKIP 远程尾部：当前没有可用的 SSH 会话')
-        } else {
-          push('远程也能读尾部', !remote.error && remote.lines > 0, remote.path || remote.error || '')
-          // 切片从文件中途开始，起点落在半个汉字里就会出 U+FFFD —— 这条最容易被忽略
-          push('远程尾部没有乱码', remote.bad === false, remote.bad ? '出现了 U+FFFD' : '')
-          push(
-            '远程读到的是真末尾',
-            !remote.end || String(remote.tail).includes(remote.end),
-            String(remote.tail || '').slice(-24)
-          )
-        }
-
-        await wait(300)
-        await shot('thshell-log.png')
-
-        /* 日志弹窗是三段结构（路径行 + 工具条 + 编辑器），最大化最容易在这里翻车：
-           工具条被 flex 压扁 / 编辑器没跟着长高 */
-        const readLogBox = `(() => {
-          const dlg = document.querySelector('.log-dialog')
-          if (!dlg) return null
-          const r = dlg.getBoundingClientRect()
-          const cm = dlg.querySelector('.cm-editor')
-          const bar = dlg.querySelector('.log-bar')
-          const pick = dlg.querySelector('.log-pick')
-          return {
-            vh: window.innerHeight,
-            h: Math.round(r.height),
-            bottom: Math.round(r.bottom),
-            cmH: cm ? Math.round(cm.getBoundingClientRect().height) : 0,
-            barH: bar ? Math.round(bar.getBoundingClientRect().height) : 0,
-            pickH: pick ? Math.round(pick.getBoundingClientRect().height) : 0
-          }
-        })()`
-        type LogBox = { vh: number; h: number; bottom: number; cmH: number; barH: number; pickH: number }
-        const lb0 = (await js(readLogBox)) as LogBox | null
-        await js(
-          `[...document.querySelectorAll('.log-dialog .win-ctl .wc')].find((b) => (b.getAttribute('title') || '').startsWith('最大化'))?.click()`
-        )
-        await wait(600)
-        const lbMax = (await js(readLogBox)) as LogBox | null
-        push(
-          '日志弹窗最大化后编辑器跟着长高',
-          !!lbMax && !!lb0 && lbMax.cmH > lb0.cmH + 60 && lbMax.bottom <= lbMax.vh,
-          `${lb0?.cmH} → ${lbMax?.cmH}px，底边 ${lbMax?.bottom}/${lbMax?.vh}`
-        )
-        // 工具条里的 select 只有 24px 高，被压一下就只剩半个
-        push(
-          '最大化后工具条没被压扁',
-          !!lbMax && !!lb0 && lbMax.barH >= lb0.barH && lbMax.pickH >= 20,
-          `条高 ${lb0?.barH} → ${lbMax?.barH}px`
-        )
-        await shot('thshell-log-max.png')
-        // 还原回原尺寸：后面还要用底栏的「关闭」走一遍正常关窗
-        await js(
-          `[...document.querySelectorAll('.log-dialog .win-ctl .wc')].find((b) => (b.getAttribute('title') || '').startsWith('还原'))?.click()`
-        )
-        await wait(400)
-        const lbBack = (await js(readLogBox)) as LogBox | null
-        push(
-          '点还原能回到原来的尺寸',
-          !!lbBack && !!lb0 && Math.abs(lbBack.h - lb0.h) <= 4,
-          `${lbMax?.h} → ${lbBack?.h}px（原 ${lb0?.h}）`
-        )
-
-        // ---------- 底栏图标语义：眼睛=看、笔=改，重命名不能再抢那支笔 ----------
-        // 关掉弹窗，选中 many.log，然后看底栏第 4 个按钮（打开）是不是换成了「查看日志」
-        await js(`(() => {
-          const b = [...document.querySelectorAll('.log-dialog .el-button')].find((x) => x.textContent.includes('关闭'))
-          b?.click()
-        })()`)
-        await wait(700)
-        await js(`(() => {
-          const rows = document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row') || []
-          const row = [...rows].find((r) => r.textContent.includes('many.log'))
-          row?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(400)
-        const foot = (await js(`(() => {
-          const p = document.querySelectorAll('.fm .pane')[0]
-          if (!p) return { err: 'no-pane' }
-          const btns = [...p.querySelectorAll('.pane-foot .el-button')]
-          const pathOf = (b) => b?.querySelector('svg')?.innerHTML || ''
-          // 0 新建文件夹 / 1 重命名 / 2 删除 / 3 打开
-          return {
-            same: pathOf(btns[3]) === pathOf(btns[1])
-          }
-        })()`)) as Record<string, any>
-        // 图标形状只有"跟重命名不一样"这一条能自动断言，文案靠下一步真悬停
-        push('重命名和打开不是同一个图标', foot.same === false, foot.same ? '两个按钮图形一样' : '')
-        await js(`document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.pane-foot .el-button')[3]?.dispatchEvent(new MouseEvent('mouseenter'))`)
-        let openTip = ''
-        for (let i = 0; i < 8 && !openTip; i += 1) {
-          await wait(300)
-          openTip = ((await js(`(() => {
-            const b = document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.pane-foot .el-button')[3]
-            const id = b?.getAttribute('aria-describedby')
-            const tip = id ? document.getElementById(id) : null
-            return tip && getComputedStyle(tip).visibility !== 'hidden' ? tip.textContent.trim() : ''
-          })()`)) as string) || ''
-        }
-        push('选中日志时按钮变成「查看日志」', openTip === '查看日志', openTip || '没有提示')
-
-        let failed = 0
-        for (const [name, ok, detail] of checks) {
-          if (!ok) failed += 1
-          console.log(`[smoke] ${ok ? 'PASS' : 'FAIL'} ${name}${detail ? '：' + detail : ''}`)
-        }
-        console.log(`[smoke] log ${failed ? failed + ' 项失败' : '全部通过'}（${checks.length} 项）`)
-
-        fs.rmSync(dir, { recursive: true, force: true })
-        finish()
-        return
-      }
-
-      // pdf 模式：PDF 预览。
-      // 这条链路出过"浏览器能打开、我们打不开"的事故 —— 根因是 CSP 里没有 blob:，
-      // pdf.js 的 worker（用 Blob 起的 module worker）被拦掉，回退的 fake worker 也被拦。
-      // 所以要真造一个 PDF、真渲染、真去数画布上的黑像素，不能只看"弹窗开了"。
-      if (mode === 'pdf') {
-        await wait(1500)
-
-        const dir = path.join(os.tmpdir(), 'thshell-pdf-smoke')
-        fs.rmSync(dir, { recursive: true, force: true })
-        fs.mkdirSync(dir, { recursive: true })
-        const pdfPath = path.join(dir, 'demo.pdf')
-
-        /**
-         * 手搓一个最小合法 PDF（1 页 + Helvetica 一行字）。
-         * 依赖库生成太麻烦，而要验的只是"pdf.js 能不能解析并画出来"，
-         * 所以 xref 表自己算偏移 —— 少这一张表 pdf.js 会走"坏 xref 重建"，
-         * 那样验的就不是正常路径了。
-         */
-        {
-          const content = 'BT /F1 18 Tf 40 96 Td (ThShell PDF OK 2026) Tj ET'
-          const bodies = [
-            '<< /Type /Catalog /Pages 2 0 R >>',
-            '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-            '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 340 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
-            `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
-            '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'
-          ]
-          let out = '%PDF-1.4\n'
-          const offsets: number[] = []
-          bodies.forEach((body, i) => {
-            offsets.push(out.length)
-            out += `${i + 1} 0 obj\n${body}\nendobj\n`
-          })
-          const xrefAt = out.length
-          out += `xref\n0 ${bodies.length + 1}\n0000000000 65535 f \n`
-          for (const off of offsets) out += `${String(off).padStart(10, '0')} 00000 n \n`
-          out += `trailer\n<< /Size ${bodies.length + 1} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`
-          fs.writeFileSync(pdfPath, Buffer.from(out, 'latin1'))
-        }
-
-        const checks: [string, boolean, string][] = []
-        const push = (name: string, ok: boolean, detail = '') => checks.push([name, ok, detail])
-        push('造出来的 PDF 有内容', fs.statSync(pdfPath).size > 400, `${fs.statSync(pdfPath).size} 字节`)
-
-        await js(
-          `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
-        )
-        await wait(4000)
-        await js(
-          `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('文件'))?.click()`
-        )
-        await wait(1800)
-        await js(`(() => {
-          const el = document.querySelectorAll('.fm .pane')[0]?.querySelector('.path-input')
-          if (!el) return 'no-input'
-          el.value = ${JSON.stringify(dir)}
-          el.dispatchEvent(new Event('input', { bubbles: true }))
-          el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(1000)
-        const hit = await js(`(() => {
-          const rows = document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row') || []
-          const row = [...rows].find((r) => r.textContent.includes('demo.pdf'))
-          if (!row) return 'no-row'
-          row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(2200)
-
-        // 渲染是异步的（解析 → 取页 → 画 canvas），轮询到画布出来为止
-        let state = { open: false, alert: '', pages: '', canvases: 0, w: 0, h: 0, dark: 0 }
-        for (let i = 0; i < 24; i += 1) {
-          state = (await js(`(() => {
-            const dlg = document.querySelector('.preview-dialog')
-            if (!dlg) return { open: false, alert: '', pages: '', canvases: 0, w: 0, h: 0, dark: 0 }
-            const overlay = dlg.closest('.el-overlay') || dlg
-            const canvas = dlg.querySelector('.pdf-page canvas')
-            let w = 0, h = 0, dark = 0
-            if (canvas) {
-              w = canvas.width
-              h = canvas.height
-              try {
-                const d = canvas.getContext('2d').getImageData(0, 0, w, h).data
-                // 数"够黑的像素"：文字画上去才会有，空白页是 0
-                for (let k = 0; k < d.length; k += 4) {
-                  if (d[k] < 160 && d[k + 1] < 160 && d[k + 2] < 160) dark += 1
-                }
-              } catch (e) { dark = -1 }
-            }
-            return {
-              open: getComputedStyle(overlay).display !== 'none' && overlay.getBoundingClientRect().height > 0,
-              alert: dlg.querySelector('.pdf-alert')?.textContent?.trim() || '',
-              pages: dlg.querySelector('.pdf-pages')?.textContent?.trim() || '',
-              canvases: dlg.querySelectorAll('.pdf-page canvas').length,
-              w, h, dark
-            }
-          })()`)) as typeof state
-          // 「有画布」和「画布上有字」不是同一时刻：canvas 挂上去之后才真正往上画，
-          // 所以两个条件都满足才停，否则会把"还没画完"当成"白板"
-          if ((state.canvases > 0 && state.dark > 100) || state.alert) break
-          await wait(300)
-        }
-
-        push('双击 PDF 打开了预览', hit === 'ok' && state.open === true, hit)
-        // 这条就是用户看到的那句 "Setting up fake worker failed…"，现在是零容忍
-        push('没有报错提示', !state.alert, state.alert.slice(0, 90))
-        push('读出了页数', state.pages.includes('1 页'), state.pages || '没显示页数')
-        push('画布渲染出来了', state.canvases > 0, `${state.canvases} 个 canvas`)
-        push('画布尺寸正常', state.w > 0 && state.h > 0, `${state.w}×${state.h}`)
-        push('画布上真有内容（不是白板）', state.dark > 100, `深色像素 ${state.dark}`)
-
-        await wait(300)
-        await shot('thshell-pdf.png')
-
-        let failed = 0
-        for (const [name, ok, detail] of checks) {
-          if (!ok) failed += 1
-          console.log(`[smoke] ${ok ? 'PASS' : 'FAIL'} ${name}${detail ? '：' + detail : ''}`)
-        }
-        console.log(`[smoke] pdf ${failed ? failed + ' 项失败' : '全部通过'}（${checks.length} 项）`)
-
-        fs.rmSync(dir, { recursive: true, force: true })
-        finish()
-        return
-      }
-
-      /**
-       * files 模式：文件类型图标 + 图片预览。
-       *
-       * 图标这种"一列 16px 小图形"的东西，截图看十遍也只能说"好像不一样"，
-       * 所以这里直接读每一行图标的 class（`k-image` / `k-archive` …）逐项断言。
-       * 图片预览则要真解一次：造一张 24×24 的真 PNG（自算 zlib + CRC），
-       * 断言 naturalWidth 和缩放按钮，最后截图目检。
-       */
-      if (mode === 'files') {
-        const dir = path.join(os.tmpdir(), 'thshell-files-smoke')
-        fs.rmSync(dir, { recursive: true, force: true })
-        fs.mkdirSync(dir, { recursive: true })
-
-        // 24×24，左上红块 / 右下蓝块 / 其余青绿，101 字节
-        const PNG = Buffer.from(
-          'iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAIAAABvFaqvAAAALElEQVR42mP4b2ODFcntW0ASYhg1' +
-            'aEQbRKqGUYNGDaKGQRo9/7GiUYNGtEEApCRjru8t4yEAAAAASUVORK5CYII=',
-          'base64'
-        )
-
-        /** [文件名, 内容, 期望的图标种类] */
-        const files: [string, string | Buffer, string][] = [
-          ['shot.png', PNG, 'image'],
-          ['icon.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>\n', 'image'],
-          ['notes.md', '# 说明\n', 'text'],
-          ['app.py', 'print(1)\n', 'code'],
-          ['Main.java', 'class A {}\n', 'code'],
-          ['config.yml', 'a: 1\n', 'config'],
-          ['access.log', '2026-11-10 10:00:00 ok\n', 'log'],
-          ['backup.zip', 'PK', 'archive'],
-          ['photo.tar.gz', 'gz', 'archive'],
-          ['movie.mp4', 'mp4', 'video'],
-          ['song.mp3', 'ID3', 'audio'],
-          ['report.docx', 'PK', 'doc'],
-          ['sheet.xlsx', 'PK', 'sheet'],
-          ['slides.pptx', 'PK', 'slide'],
-          ['manual.pdf', '%PDF-1.4\n', 'pdf'],
-          ['tool.exe', 'MZ', 'exe'],
-          ['server.pem', '-----BEGIN-----\n', 'key'],
-          ['app.db', 'SQLite', 'db'],
-          ['blob.dat', 'x', 'other'],
-          ['README', 'readme\n', 'text']
-        ]
-        for (const [name, content] of files) {
-          fs.writeFileSync(path.join(dir, name), content as string | Buffer)
-        }
-
-        await wait(1500)
-        await js(
-          `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
-        )
-
-        /**
-         * 建连那几秒面板全是空的，页签图标得转起来，否则用户看不出是在连还是点错了。
-         * SSH 握手通常 200ms 起步，这里 20ms 一采，抓得到。
-         */
-        const spinning = (await js(`(async () => {
-          const seen = new Set()
-          for (let i = 0; i < 80; i++) {
-            document.querySelectorAll('.seg-btn').forEach((b) => {
-              if (b.querySelector('.el-icon.spin')) seen.add((b.textContent || '').trim())
-            })
-            if (seen.size >= 4) break
-            await new Promise((r) => setTimeout(r, 20))
-          }
-          return [...seen]
-        })()`)) as string[]
-
-        await shot('files-seg-busy.png')
-        await wait(3500)
-        await js(
-          `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('文件'))?.click()`
-        )
-        await wait(1800)
-        await js(`(() => {
-          const el = document.querySelectorAll('.fm .pane')[0]?.querySelector('.path-input')
-          if (!el) return 'no-input'
-          el.value = ${JSON.stringify(dir)}
-          el.dispatchEvent(new Event('input', { bubbles: true }))
-          el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(1200)
-
-        const checks: [string, boolean, string][] = []
-        const push = (name: string, ok: boolean, detail = '') => checks.push([name, ok, detail])
-
-        push('连接中页签图标转圈', spinning.length >= 4, spinning.join('/'))
-        // 数据到位后要停，不然一排永远不会停的圈比不转还糟
-        const stillSpin = (await js(`(() => {
-          const b = [...document.querySelectorAll('.seg-btn')].find((x) =>
-            (x.textContent || '').includes('文件')
-          )
-          return !!b?.querySelector('.el-icon.spin')
-        })()`)) as boolean
-        push('加载完文件页签停止转圈', !stillSpin)
-
-        const rows = (await js(`(() => {
-          const pane = document.querySelectorAll('.fm .pane')[0]
-          if (!pane) return []
-          return [...pane.querySelectorAll('.rows .row')].map((r) => ({
-            name: r.querySelector('.fname')?.textContent?.trim() || '',
-            // 图标的种类写在 class 上（k-image / k-archive …），比读 SVG 的 path 稳
-            kind: [...(r.querySelector('.ficon')?.classList || [])]
-              .find((c) => c.startsWith('k-'))?.slice(2) || ''
-          }))
-        })()`)) as { name: string; kind: string }[]
-
-        const wrong: string[] = []
-        for (const [name, , want] of files) {
-          const row = rows.find((r) => r.name === name)
-          if (!row) wrong.push(`${name}(没出现)`)
-          else if (row.kind !== want) wrong.push(`${name}=${row.kind || '无'}（应 ${want}）`)
-        }
-        push('每个文件都用了对应类型的图标', wrong.length === 0, wrong.join('、') || `${rows.length} 行`)
-        push(
-          '图标种类够散（不是一张纸打天下）',
-          new Set(rows.map((r) => r.kind)).size >= 10,
-          `${new Set(rows.map((r) => r.kind)).size} 种`
-        )
-
-        // 先把列表本身截一张（弹窗会盖住左栏），再看预览。
-        // 截图前再点一次「文件」：SSH 掉线后视图会被切回终端，那时截到的是终端页
-        await js(
-          `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('文件'))?.click()`
-        )
-        await wait(500)
-        await shot('thshell-files.png')
-
-        // 双击真 PNG，看预览面板
-        const hit = await js(`(() => {
-          const pane = document.querySelectorAll('.fm .pane')[0]
-          const row = [...(pane?.querySelectorAll('.rows .row') || [])]
-            .find((r) => r.querySelector('.fname')?.textContent?.trim() === 'shot.png')
-          if (!row) return 'no-row'
-          row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(1800)
-
-        const readImg = `(() => {
-          const dlg = document.querySelector('.preview-dialog')
-          if (!dlg) return null
-          const img = dlg.querySelector('.img-el')
-          return {
-            open: true,
-            tag: (dlg.querySelector('.preview-tag')?.textContent || '').trim(),
-            dim: (dlg.querySelector('.img-dim')?.textContent || '').trim(),
-            pct: parseInt((dlg.querySelector('.img-scale')?.textContent || '0'), 10) || 0,
-            natW: img?.naturalWidth || 0,
-            natH: img?.naturalHeight || 0,
-            complete: !!img?.complete,
-            err: (dlg.querySelector('.img-alert')?.textContent || '').trim().slice(0, 80),
-            hasStage: !!dlg.querySelector('.img-scroll')
-          }
-        })()`
-        const img1 = (await js(readImg)) as {
-          open: boolean
-          tag: string
-          dim: string
-          pct: number
-          natW: number
-          natH: number
-          complete: boolean
-          err: string
-          hasStage: boolean
-        } | null
-
-        push('双击图片打开了预览', hit === 'ok' && !!img1?.open, hit)
-        push('是图片预览面板，不是 office 预览', img1?.tag === '图片预览', img1?.tag || '没有标签')
-        push(
-          '图真的解码出来了',
-          img1?.complete === true && img1?.natW === 24 && img1?.natH === 24,
-          `${img1?.natW}×${img1?.natH}`
-        )
-        push('尺寸显示 24 × 24', img1?.dim === '24 × 24', img1?.dim || '空')
-        push('没有报错提示', !img1?.err, img1?.err || '')
-        push('有棋盘格底（能看出透明区域）', img1?.hasStage === true)
-        // 24px 的小图适应窗口时会放大到 4 倍上限，正好能看清像素
-        push('默认按适应窗口放大', !!img1 && img1.pct >= 100 && img1.pct <= 1600, `${img1?.pct}%`)
-
-        await js(
-          `[...document.querySelectorAll('.preview-dialog .img-btn')].find((b) => b.textContent.trim() === '1:1')?.click()`
-        )
-        await wait(400)
-        const pct11 = ((await js(readImg)) as { pct: number } | null)?.pct ?? 0
-        push('切到 1:1 就是 100%', pct11 === 100, `${pct11}%`)
-
-        await js(`document.querySelector('.preview-dialog .img-btn[title="放大"]')?.click()`)
-        await wait(400)
-        const pctZoom = ((await js(readImg)) as { pct: number } | null)?.pct ?? 0
-        push('还能再放大', pctZoom === 110, `${pctZoom}%`)
-
-        /* ---------- 弹窗的窗口态：最大化 / 最小化 / 关闭 ----------
-           一律量几何。"看起来变大了"这种结论截图给不出来，而且缩略图还会骗人。 */
-        const readWin = `(() => {
-          const dlg = document.querySelector('.preview-dialog')
-          if (!dlg) return null
-          const r = dlg.getBoundingClientRect()
-          const body = dlg.querySelector('.el-dialog__body')
-          const stage = dlg.querySelector('.img-scroll')
-          const overlay = dlg.closest('.el-overlay')
-          return {
-            vw: window.innerWidth,
-            vh: window.innerHeight,
-            w: Math.round(r.width),
-            h: Math.round(r.height),
-            bottom: Math.round(r.bottom),
-            bodyShown: !!body && getComputedStyle(body).display !== 'none',
-            stageH: stage ? Math.round(stage.getBoundingClientRect().height) : 0,
-            clickThru: !!overlay && getComputedStyle(overlay).pointerEvents === 'none',
-            btns: [...dlg.querySelectorAll('.win-ctl .wc')].map((b) => b.getAttribute('title'))
-          }
-        })()`
-        type WinBox = {
-          vw: number
-          vh: number
-          w: number
-          h: number
-          bottom: number
-          bodyShown: boolean
-          stageH: number
-          clickThru: boolean
-          btns: string[]
-        }
-
-        const w0 = (await js(readWin)) as WinBox | null
-        push('标题栏有最小化/最大化/关闭三颗按钮', w0?.btns.length === 3, (w0?.btns || []).join(' / '))
-
-        const clickWin = (title: string) =>
-          js(
-            `[...document.querySelectorAll('.preview-dialog .win-ctl .wc')].find((b) => (b.getAttribute('title') || '').startsWith(${JSON.stringify(
-              title
-            )}))?.click()`
-          )
-
-        await clickWin('最大化')
-        await wait(500)
-        const wMax = (await js(readWin)) as WinBox | null
-        push(
-          '最大化铺满了窗口',
-          !!wMax && !!w0 && wMax.w > w0.w && wMax.w >= wMax.vw - 24 && wMax.h >= wMax.vh * 0.9,
-          `${wMax?.w}×${wMax?.h}（窗口 ${wMax?.vw}×${wMax?.vh}，原来 ${w0?.w}×${w0?.h}）`
-        )
-        // 只是外框变大、里面还是 68vh 的话，这功能等于没做
-        push('内容区跟着长高了', !!wMax && !!w0 && wMax.stageH > w0.stageH + 40, `${w0?.stageH} → ${wMax?.stageH}px`)
-        push('最大化后底边没被顶出屏幕', !!wMax && wMax.bottom <= wMax.vh, `底边 ${wMax?.bottom} / ${wMax?.vh}`)
-        await shot('thshell-files-preview-max.png')
-
-        await clickWin('最小化')
-        await wait(500)
-        const wMin = (await js(readWin)) as WinBox | null
-        const minCls = (await js(`!!document.querySelector('.preview-dialog.min')`)) as boolean
-        push(
-          '最小化收成了右下角一条',
-          minCls && !!wMin && wMin.h <= 44 && !wMin.bodyShown,
-          `高 ${wMin?.h}px，正文${wMin?.bodyShown ? '还在' : '已隐藏'}`
-        )
-        // 遮罩不收掉点击的话，小条看着在、后面的文件列表却点不动
-        push('收起后遮罩不再挡着后面的界面', !!wMin && wMin.clickThru === true)
-        await shot('thshell-files-preview-min.png')
-
-        await js(`document.querySelector('.preview-dialog .edit-head.min')?.click()`)
-        await wait(500)
-        const wBack = (await js(readWin)) as WinBox | null
-        const backMin = (await js(`!!document.querySelector('.preview-dialog.min')`)) as boolean
-        push(
-          '点小条能展开回来，内容还在',
-          !backMin && !!wBack && wBack.h > 200 && wBack.bodyShown && wBack.stageH > 40,
-          `高 ${wBack?.h}px，图区 ${wBack?.stageH}px`
-        )
-        // 收起再展开如果重建了组件，缩放会跳回"适应窗口"，这里继续是刚才的 110% 才说明没重来
-        const pctBack = ((await js(readImg)) as { pct: number } | null)?.pct ?? 0
-        push('展开后缩放位置没被重置', pctBack === 110, `${pctBack}%`)
-
-        await shot('thshell-files-preview.png')
-
-        await js(`document.querySelector('.preview-dialog .win-ctl .wc.close')?.click()`)
-        await wait(500)
-        const gone = (await js(`!document.querySelector('.preview-dialog')`)) as boolean
-        push('关闭键真的关掉了', gone)
-
-        let failed = 0
-        for (const [name, ok, detail] of checks) {
-          if (!ok) failed += 1
-          console.log(`[smoke] ${ok ? 'PASS' : 'FAIL'} ${name}${detail ? '：' + detail : ''}`)
-        }
-        console.log(`[smoke] files ${failed ? failed + ' 项失败' : '全部通过'}（${checks.length} 项）`)
-
-        fs.rmSync(dir, { recursive: true, force: true })
-        finish()
-        return
-      }
-
-      /**
-       * perm 模式：远程列表的「权限」和「用户 / 组」两列。
-       *
-       * 这三段逻辑都是"算错了照样能显示"的：权限串由 mode 位拼、属主从 SFTP 长格式里抠、
-       * 能不能写要拿登录用户的 uid + 全部 gid 去比三档位。所以不靠截图，
-       * 先造一组已知权限的文件，再用三种身份（root / 真身 / 陌生人）各列一遍逐项断言，
-       * 最后才看 DOM 里红字对不对。
-       */
-      if (mode === 'perm') {
-        await wait(1500)
-        const checks: [string, boolean, string][] = []
-        const push = (name: string, ok: boolean, detail = '') => checks.push([name, ok, detail])
-
-        await js(
-          `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
-        )
-        await wait(5000)
-        await js(
-          `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('文件'))?.click()`
-        )
-        await wait(1800)
-
-        const sid = (await js(
-          `window.__store?.tabs.find((t) => t.sessionId)?.sessionId || ''`
-        )) as string
-        const sftp = sid ? await ssh.getSftp(sid) : null
-        if (!sid || !sftp) {
-          console.log('[smoke] SKIP perm：当前没有可用的 SSH 会话')
-          finish()
-          return
-        }
-
-        const who = await ssh.getIdentity(sid)
-        push(
-          '问到了登录用户的 uid 和全部 gid',
-          !!who && who.uid >= 0 && who.gids.length > 0,
-          who ? `uid=${who.uid} gids=${who.gids.join(',')}` : '拿不到'
-        )
-
-        // 已知权限的一组样本：目录 755、子目录 700、文件 644 / 600 / 444。
-        // 用 shell 一步做完：chmod 走 exec 比走 SFTP 少几次往返
-        const dir = '/tmp/thshell-perm-smoke'
-        await ssh.exec(
-          sid,
-          `rm -rf ${dir} && mkdir -p ${dir}/sub && printf a > ${dir}/f644 && printf b > ${dir}/f600 && printf c > ${dir}/f444 && chmod 755 ${dir} && chmod 700 ${dir}/sub && chmod 644 ${dir}/f644 && chmod 600 ${dir}/f600 && chmod 444 ${dir}/f444`
-        )
-
-        const asRoot = await listRemote(sftp, dir, { uid: 0, gids: [0], username: 'root' })
-        const asMe = await listRemote(sftp, dir, who)
-        const asOther = await listRemote(sftp, dir, {
-          uid: 100007,
-          gids: [100007],
-          username: 'smoke-nobody'
-        })
-        const byName = (list: FileEntry[], n: string) => list.find((e) => e.name === n)
-        const isRootUser = who?.uid === 0
-
-        push(
-          '权限串按 ls 的写法给',
-          byName(asMe, 'f644')?.modeText === 'rw-r--r--' && byName(asMe, 'f600')?.modeText === 'rw-------',
-          `${byName(asMe, 'f644')?.modeText || '空'} / ${byName(asMe, 'f600')?.modeText || '空'}`
-        )
-        push(
-          '只读文件和目录的权限也对',
-          byName(asMe, 'sub')?.modeText === 'rwx------' && byName(asMe, 'f444')?.modeText === 'r--r--r--',
-          `${byName(asMe, 'sub')?.modeText} / ${byName(asMe, 'f444')?.modeText}`
-        )
-        push(
-          '属主和属组都抠出来了',
-          !!byName(asMe, 'f644')?.owner && !!byName(asMe, 'f644')?.group,
-          `${byName(asMe, 'f644')?.owner}:${byName(asMe, 'f644')?.group}`
-        )
-        // root 不看权限位：444 也判可写。判成不可写会让人莫名其妙去 sudo
-        push(
-          'root 无视权限位',
-          asRoot.length > 0 && asRoot.every((e) => e.writable === true),
-          `${asRoot.filter((e) => e.writable !== true).length} 条判为不可写`
-        )
-        // 陌生人：这组样本的 other 位都没有 w，一条都不该可写
-        push(
-          '不属于自己/自己组的文件判为不可写',
-          asOther.length > 0 && asOther.every((e) => e.writable === false),
-          `${asOther.filter((e) => e.writable).length} 条判为可写`
-        )
-        push(
-          '属主自己按 owner 位判定',
-          byName(asMe, 'f600')?.writable === true &&
-            byName(asMe, 'f444')?.writable === (isRootUser ? true : false),
-          `600=${byName(asMe, 'f600')?.writable} 444=${byName(asMe, 'f444')?.writable}${
-            isRootUser ? '（root 例外）' : ''
-          }`
-        )
-
-        // ---- DOM：远程栏真的进这个目录，看两列渲染成什么样 ----
-        await js(`(() => {
-          const el = document.querySelectorAll('.fm .pane')[1]?.querySelector('.path-input')
-          if (!el) return 'no-input'
-          el.value = ${JSON.stringify(dir)}
-          el.dispatchEvent(new Event('input', { bubbles: true }))
-          el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }))
-          return 'ok'
-        })()`)
-        await wait(1800)
-
-        const dom = (await js(`(() => {
-          const pane = document.querySelectorAll('.fm .pane')[1]
-          const rows = [...(pane?.querySelectorAll('.rows .row') || [])]
-          return {
-            head: [...(pane?.querySelectorAll('.list-head span') || [])].map((s) => s.textContent.trim()),
-            rows: rows.map((r) => ({
-              name: r.querySelector('.fname')?.textContent?.trim() || '',
-              mode: r.querySelector('.col-mode')?.textContent?.trim() || '',
-              owner: r.querySelector('.col-owner')?.textContent?.trim() || '',
-              red: !!r.querySelector('.col-mode.nowrite')
-            }))
-          }
-        })()`)) as {
-          head: string[]
-          rows: { name: string; mode: string; owner: string; red: boolean }[]
-        }
-
-        push(
-          '表头多了「权限」和「用户 / 组」两列',
-          dom.head.includes('权限') && dom.head.includes('用户 / 组'),
-          dom.head.join(' | ')
-        )
-        push(
-          '每一行都显示了 9 位权限串',
-          dom.rows.length >= 4 && dom.rows.every((r) => /^[rwxsStT-]{9}$/.test(r.mode)),
-          `${dom.rows.length} 行，例 ${dom.rows[0]?.mode || '空'}`
-        )
-        push(
-          '用户 / 组按 `user:group` 显示',
-          dom.rows.length >= 4 && dom.rows.every((r) => /^[^:]+:[^:]+$/.test(r.owner)),
-          dom.rows[0]?.owner || '空'
-        )
-        // 红字必须和主进程算的一模一样：多标一行会让人白跑一趟 sudo，少标一行会白试一次保存
-        const mismatched = dom.rows.filter(
-          (r) => r.red !== (byName(asMe, r.name)?.writable === false)
-        )
-        push(
-          '红字只出现在真正写不了的行',
-          dom.rows.length >= 4 && mismatched.length === 0,
-          mismatched.map((r) => r.name).join(',') || '全部一致'
-        )
-        if (!isRootUser) {
-          push('444 那一行确实是红的', dom.rows.find((r) => r.name === 'f444')?.red === true, '')
-        }
-
-        /* 用 root 登录时永远不会有一行是红的（root 无视权限位），
-           于是 `.nowrite` 这条 CSS 在真机上永远走不到。这里手动挂一下类，
-           量一下颜色到底变没变 —— 只验"钩子接上了"，不伪造整行数据 */
-        const redStyle = (await js(`(() => {
-          const el = document.querySelector('.list.remote .row .col-mode')
-          if (!el) return null
-          const before = getComputedStyle(el).color
-          el.classList.add('nowrite')
-          const after = getComputedStyle(el).color
-          el.classList.remove('nowrite')
-          return { before, after }
-        })()`)) as { before: string; after: string } | null
-        push(
-          '标红真的接到了危险色上',
-          !!redStyle && redStyle.after !== redStyle.before,
-          `${redStyle?.before} → ${redStyle?.after}`
-        )
-
-        /* 窄窗口下这两列会把文件名挤没：容器查询该按"每栏宽度"收起它们 */
-        const [winW, winH] = mainWindow!.getSize()
-        mainWindow!.setSize(1080, 760)
-        // 改窗口尺寸后布局要再过一帧才稳，800ms 偶尔会量到中间态
-        await wait(1200)
-        const narrow = (await js(`(() => {
-          const pane = document.querySelectorAll('.fm .pane')[1]
-          const list = pane?.querySelector('.list')
-          const row = pane?.querySelector('.list .row')
-          const owner = pane?.querySelector('.col-owner')
-          const modeCell = pane?.querySelector('.col-mode')
-          const nameCell = pane?.querySelector('.col-name')
-          return {
-            paneW: Math.round(list?.getBoundingClientRect().width || 0),
-            ownerShown: !!owner && getComputedStyle(owner).display !== 'none',
-            modeShown: !!modeCell && getComputedStyle(modeCell).display !== 'none',
-            template: row ? getComputedStyle(row).gridTemplateColumns : '',
-            nameW: Math.round(nameCell?.getBoundingClientRect().width || 0),
-            listW: row ? Math.round(row.getBoundingClientRect().width) : 0
-          }
-        })()`)) as {
-          paneW: number
-          ownerShown: boolean
-          modeShown: boolean
-          template: string
-          nameW: number
-          listW: number
-        }
-        push(
-          '窄窗口下先舍属主列，不挤文件名',
-          narrow.paneW >= 560 || (!narrow.ownerShown && narrow.nameW > 90),
-          `栏宽 ${narrow.paneW}px（行宽 ${narrow.listW}），属主列${narrow.ownerShown ? '还在' : '已收起'}，权限列${
-            narrow.modeShown ? '还在' : '已收起'
-          }，文件名 ${narrow.nameW}px，栅格 ${narrow.template}`
-        )
-        mainWindow!.setSize(winW, winH)
-        await wait(1000)
-        await shot('thshell-perm.png')
-
-        // 属性面板也跟着改成同一套说法（`rw-r--r-- (644)` + `root:root`），顺手验一下
-        await js(`(() => {
-          const pane = document.querySelectorAll('.fm .pane')[1]
-          const row = [...(pane?.querySelectorAll('.rows .row') || [])].find((r) =>
-            r.textContent.includes('f644')
-          )
-          row?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-          row?.dispatchEvent(
-            new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 620, clientY: 300 })
-          )
-          return 'ok'
-        })()`)
-        await wait(600)
-        await js(
-          `[...document.querySelectorAll('.ctx-menu .ctx-item')].find((e) => e.textContent.trim() === '属性')?.click()`
-        )
-        await wait(600)
-        const propsText = (await js(`(() => {
-          return [...document.querySelectorAll('.props .prop-row')].map((r) => ({
-            k: r.querySelector('.prop-k')?.textContent?.trim() || '',
-            v: r.querySelector('.prop-v')?.textContent?.replace(/\\s+/g, ' ').trim() || ''
-          }))
-        })()`)) as { k: string; v: string }[]
-        const propOf = (k: string) => propsText.find((r) => r.k === k)?.v || ''
-        push(
-          '属性面板的权限带八进制',
-          /^[rwxsStT-]{9} \(\d{3}\)$/.test(propOf('权限')),
-          propOf('权限') || '没有这一行'
-        )
-        push(
-          '属性面板写了属主 / 属组',
-          /^[^:]+:[^:]+/.test(propOf('属主 / 属组')),
-          propOf('属主 / 属组') || '没有这一行'
-        )
-        await shot('thshell-perm-props.png')
-        await js(
-          `document.querySelector('.props')?.closest('.el-dialog')?.querySelector('.el-dialog__footer .el-button')?.click()`
-        )
-        await wait(400)
-        await ssh.exec(sid, `rm -rf ${dir}`)
-
-        let failed = 0
-        for (const [name, ok, detail] of checks) {
-          if (!ok) failed += 1
-          console.log(`[smoke] ${ok ? 'PASS' : 'FAIL'} ${name}${detail ? '：' + detail : ''}`)
-        }
-        console.log(`[smoke] perm ${failed ? failed + ' 项失败' : '全部通过'}（${checks.length} 项）`)
-
-        finish()
-        return
-      }
-
-      // sys 模式：系统信息页。先用一段真实格式的 shell 输出喂解析器逐项断言，
-      // 再连真机切到「系统」页截图 —— 解析这种事只在真机上肉眼看，坏了也看不出来。
-      if (mode === 'sys') {
-        await wait(1500)
-
-        const canned = [
-          '@@OS@@',
-          'NAME="Ubuntu"',
-          'VERSION="22.04.4 LTS (Jammy Jellyfish)"',
-          'PRETTY_NAME="Ubuntu 22.04.4 LTS"',
-          'ID=ubuntu',
-          '@@KERNEL@@',
-          'Linux 5.15.0-119-generic x86_64',
-          '@@HOST@@',
-          'th-node-01',
-          '@@CPU@@',
-          'model name\t: Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz',
-          '8',
-          '@@MEM@@',
-          'MemTotal:       32767684 kB',
-          'MemFree:         1234567 kB',
-          'MemAvailable:   20000000 kB',
-          '@@UP@@',
-          '10666560.78 42000000.00',
-          '@@LOAD@@',
-          '0.52 0.41 0.38 2/345 6789',
-          '@@PROC@@',
-          '187',
-          '@@DATE@@',
-          '2026-11-09 17:49:20 CST +0800',
-          '@@VIRT@@',
-          'kvm',
-          '@@DISK@@',
-          '/dev/sda1 ext4 40G 12G 26G 32% /boot',
-          '/dev/mapper/vg-root ext4 200G 150G 40G 79% /',
-          'tmpfs tmpfs 16G 0 16G 0% /dev/shm',
-          '@@INODE@@',
-          '/dev/sda1 ext4 2621440 300 2621140 1% /boot',
-          '/dev/mapper/vg-root ext4 13107200 120000 12987200 1% /',
-          'tmpfs tmpfs 4000000 2 3999998 1% /dev/shm',
-          '@@LINK@@',
-          '1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\\    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00',
-          '2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP mode DEFAULT group default qlen 1000\\    link/ether 00:50:56:a1:b2:c3 brd ff:ff:ff:ff:ff:ff',
-          '3: docker0: <NO-CARRIER,BROADCAST,MULTICAST,UP> mtu 1500 qdisc noqueue state DOWN mode DEFAULT group default\\    link/ether 02:42:1a:2b:3c:4d brd ff:ff:ff:ff:ff:ff',
-          '@@ADDR@@',
-          '1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever',
-          '2: eth0    inet 172.30.10.206/22 brd 172.30.11.255 scope global eth0\\       valid_lft forever preferred_lft forever',
-          '2: eth0    inet6 fe80::250:56ff:fea1:b2c3/64 scope link \\       valid_lft forever preferred_lft forever',
-          '3: docker0    inet 172.17.0.1/16 brd 172.17.255.255 scope global docker0\\       valid_lft forever preferred_lft forever',
-          '@@ROUTE@@',
-          'default via 172.30.11.1 dev eth0 proto static',
-          '172.30.8.0/22 dev eth0 proto kernel scope link src 172.30.10.206',
-          '@@DNS@@',
-          'nameserver 172.30.0.2',
-          'nameserver 114.114.114.114',
-          '@@WHO@@',
-          'root     pts/0        2026-11-09 16:45 (10.200.58.237)',
-          'root     pts/1        2026-11-09 17:02 ()',
-          '@@CRON@@',
-          '###SRC:u:root',
-          '# collectd 示例注释',
-          'PATH=/usr/local/sbin:/usr/bin',
-          '*/5 * * * * /usr/sbin/ntpdate pool.ntp.org >/dev/null 2>&1',
-          '0 3 * * * /root/backup.sh',
-          '@reboot /usr/local/bin/agentd --start',
-          '###SRC:f:/etc/crontab',
-          'SHELL=/bin/sh',
-          '17 * * * * root cd / && run-parts --report /etc/cron.hourly',
-          '###SRC:f:/etc/cron.d/sysstat',
-          '10 0 * * * root /usr/lib64/sa/sa1 600 6 &'
-        ].join('\n')
-
-        const fakeExec = async () => ({ code: 0, stdout: canned, stderr: '' })
-        const s = await collectSystemInfo(fakeExec)
-
-        const eth0 = s?.nets.find((n) => n.name === 'eth0')
-        const docker0 = s?.nets.find((n) => n.name === 'docker0')
-        const rootDisk = s?.disks.find((d) => d.mount === '/')
-
-        const checks: [string, boolean, string][] = [
-          ['发行版名', s?.os === 'Ubuntu 22.04.4 LTS', s?.os ?? '空'],
-          ['内核', s?.kernel === 'Linux 5.15.0-119-generic', s?.kernel ?? '空'],
-          ['架构', s?.arch === 'x86_64', s?.arch ?? '空'],
-          ['主机名', s?.hostname === 'th-node-01', s?.hostname ?? '空'],
-          ['CPU 型号', (s?.cpuModel ?? '').includes('E5-2680'), s?.cpuModel ?? '空'],
-          ['核心数', s?.cpuCores === 8, `${s?.cpuCores}`],
-          ['内存 MB', s?.memTotal === 32000, `${s?.memTotal}`],
-          ['Swap 未启用', s?.swapTotal === 0, `${s?.swapTotal}`],
-          ['运行时长', s?.uptime === 10666561, `${s?.uptime}s`],
-          ['负载', s?.load1 === 0.52, `${s?.load1}`],
-          ['进程数', s?.processes === 187, `${s?.processes}`],
-          ['虚拟化', s?.virt === 'kvm', s?.virt ?? '空'],
-          ['磁盘行数', s?.disks.length === 3, `${s?.disks.length}`],
-          ['根分区使用率', rootDisk?.usePercent === 79, `${rootDisk?.usePercent}`],
-          ['根分区 inode 已合并', rootDisk?.inodePercent === 1, `${rootDisk?.inodePercent}`],
-          ['网卡排除 lo', s?.nets.length === 2, (s?.nets ?? []).map((n) => n.name).join(',')],
-          ['eth0 是 UP', eth0?.up === true, `${eth0?.up}`],
-          ['eth0 取到 IPv4', eth0?.ipv4[0] === '172.30.10.206/22', eth0?.ipv4.join(',') ?? '空'],
-          ['跳过链路本地 IPv6', (eth0?.ipv6.length ?? -1) === 0, (eth0?.ipv6 ?? []).join(',')],
-          ['docker0 是 DOWN', docker0?.up === false, `${docker0?.up}`],
-          ['默认网关', s?.gateways[0] === '172.30.11.1', (s?.gateways ?? []).join(',')],
-          ['DNS 两条', s?.dns.length === 2, (s?.dns ?? []).join(',')],
-          ['登录会话两条', s?.sessions.length === 2, `${s?.sessions.length}`],
-          /**
-           * 定时任务解析：用户 crontab（不带 user 列）、/etc/crontab 与 /etc/cron.d（带 user 列）、
-           * @reboot 特殊表达式、注释和环境变量赋值行不进任务列表。
-           */
-          ['定时任务条数', s?.cronJobs.length === 5, `${s?.cronJobs.length}`],
-          [
-            '定时任务：注释和环境变量行没被当成任务',
-            (s?.cronJobs.filter((j) => j.source === '用户 root') ?? []).length === 3,
-            (s?.cronJobs.map((j) => j.source) ?? []).join(', ')
-          ],
-          [
-            '定时任务：/etc/crontab 带 user 列',
-            s?.cronJobs.find((j) => j.source === '/etc/crontab')?.runUser === 'root',
-            s?.cronJobs.find((j) => j.source === '/etc/crontab')?.command ?? '空'
-          ],
-          [
-            '定时任务：@reboot 特殊表达式',
-            s?.cronJobs.some((j) => j.schedule === '@reboot' && j.command.includes('agentd')),
-            ''
-          ],
-          [
-            '定时任务：cron.d 命令原样保留',
-            s?.cronJobs.find((j) => j.source === '/etc/cron.d/sysstat')?.command === '/usr/lib64/sa/sa1 600 6 &',
-            s?.cronJobs.find((j) => j.source === '/etc/cron.d/sysstat')?.command ?? '空'
-          ]
-        ]
-
-        /**
-         * 未挂载磁盘的筛选规则：已挂载的、loop/sr0、以及"上面有分区但自己没文件系统的整盘"
-         * 都不该出现在列表里 —— 最后这条最容易错，整盘挂上去等于把分区表盖住。
-         */
-        const lsblkCanned = [
-          'NAME="sda" PATH="/dev/sda" SIZE="20G" TYPE="disk" FSTYPE="" MOUNTPOINT="" LABEL="" MODEL="VMware Virtual disk"',
-          'NAME="sda1" PATH="/dev/sda1" SIZE="1G" TYPE="part" FSTYPE="" MOUNTPOINT="" LABEL="" MODEL=""',
-          'NAME="sdb" PATH="/dev/sdb" SIZE="500G" TYPE="disk" FSTYPE="" MOUNTPOINT="" LABEL="" MODEL="DATA"',
-          'NAME="sdb1" PATH="/dev/sdb1" SIZE="492G" TYPE="part" FSTYPE="xfs" MOUNTPOINT="" LABEL="data" MODEL=""',
-          'NAME="sdb2" PATH="/dev/sdb2" SIZE="8G" TYPE="part" FSTYPE="swap" MOUNTPOINT="[SWAP]" LABEL="" MODEL=""',
-          'NAME="sr0" PATH="/dev/sr0" SIZE="1024M" TYPE="rom" FSTYPE="" MOUNTPOINT="" LABEL="" MODEL=""',
-          'NAME="loop0" PATH="/dev/loop0" SIZE="56M" TYPE="loop" FSTYPE="squashfs" MOUNTPOINT="/snap/core/1" LABEL="" MODEL=""'
-        ].join('\n')
-        const umDisks = await listUnmountedDisks(async () => ({
-          code: 0,
-          stdout: `@@LSBLK@@\n${lsblkCanned}\n@@FSTAB@@\n`,
-          stderr: ''
-        }))
-        checks.push(['未挂载磁盘：只留未挂载分区', umDisks.length === 3, umDisks.map((d) => d.path).join(',')])
-        checks.push(['未挂载磁盘：带文件系统的可挂', umDisks.some((d) => d.path === '/dev/sdb1' && d.fstype === 'xfs'), ''])
-        checks.push(['未挂载磁盘：空文件系统标出来', umDisks.some((d) => d.path === '/dev/sda1' && !d.fstype), ''])
-        checks.push(['未挂载磁盘：swap 分区单独标记', umDisks.some((d) => d.path === '/dev/sdb2' && d.isSwap), ''])
-        checks.push(['未挂载磁盘：不列整盘', !umDisks.some((d) => d.path === '/dev/sdb'), ''])
-        checks.push(['未挂载磁盘：不列 loop / 光驱', !umDisks.some((d) => /loop|sr0/.test(d.path)), ''])
-
-        /** 网络配置读取：nmcli 分支 */
-        const fakeNm = async (cmd: string) => {
-          if (cmd.includes('nmcli -t -f ipv4.method')) {
-            return {
-              code: 0,
-              stdout:
-                'ipv4.method:manual\nipv4.addresses:10.0.0.5/24\nipv4.gateway:10.0.0.1\nipv4.dns:8.8.8.8,1.1.1.1\n',
-              stderr: ''
-            }
-          }
-          return {
-            code: 0,
-            stdout:
-              '@@NM@@\nyes\n@@CON@@\nWired connection 1:ens160:802-3-ethernet:yes\neth-legacy:wlan0:802-11-wireless:no\n@@IFCFG@@\n@@NETPLAN@@\n',
-            stderr: ''
-          }
-        }
-        const nmCfg = await readNetConfig(fakeNm, 'ens160')
-        checks.push(['配网：认出 NetworkManager', nmCfg.backend === 'nmcli', nmCfg.backend])
-        checks.push(['配网：连接名跟设备名分开取', nmCfg.connName === 'Wired connection 1', nmCfg.connName])
-        checks.push(['配网：静态地址读成 CIDR', nmCfg.addresses[0] === '10.0.0.5/24', nmCfg.addresses.join(',')])
-        checks.push(['配网：DNS 拆成多条', nmCfg.dns.length === 2, nmCfg.dns.join(',')])
-
-        /** 网络配置读取：ifcfg 分支（没有 nmcli 的老 CentOS） */
-        const fakeIfcfg = async () => ({
-          code: 0,
-          stdout:
-            '@@NM@@\nno\n@@CON@@\n@@IFCFG@@\nDEVICE="eth0"\nBOOTPROTO="none"\nIPADDR="192.168.1.10"\nNETMASK="255.255.255.0"\nGATEWAY="192.168.1.1"\nDNS1="223.5.5.5"\nONBOOT="yes"\n@@NETPLAN@@\n',
-          stderr: ''
-        })
-        const ifcfgCfg = await readNetConfig(fakeIfcfg, 'eth0')
-        checks.push(['配网：认 ifcfg 文件', ifcfgCfg.backend === 'ifcfg', ifcfgCfg.backend])
-        checks.push([
-          '配网：NETMASK 折成前缀',
-          ifcfgCfg.addresses[0] === '192.168.1.10/24',
-          ifcfgCfg.addresses.join(',')
-        ])
-
-        // 连真机看界面：解析对了不代表页面排得下
-        await js(
-          `document.querySelector('.server-item')?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))`
-        )
-        await wait(5000)
-        await js(
-          `[...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('系统'))?.click()`
-        )
-        await wait(2500)
-        const dom = (await js(`(() => {
-          const rows = document.querySelectorAll('.sys .tbl .tr:not(.th)').length
-          const ifaces = document.querySelectorAll('.sys .iface').length
-          const table = document.querySelector('.sys .tbl')?.textContent || ''
-          const body = document.querySelector('.sys-body')?.textContent || ''
-          // 挂载点路径很长时必须换行显示，不许溢出被右边的列盖住：
-          // overflow-wrap 生效的话 scrollWidth 不会超过 clientWidth。
-          // 注意 .dev（truncate 省略号）不能进这个检查——它的 scrollWidth 本来就 > clientWidth。
-          const mntOverflow = [...document.querySelectorAll('.sys .c-mnt, .sys .c-mnt .mnt')].filter(
-            (el) => el.scrollWidth > el.clientWidth + 1
-          ).length
-          return { rows, ifaces, overlay: table.includes('overlay2'), fold: !!document.querySelector('.sys .extra-toggle'), unsupported: body.includes('没有返回系统信息'), mntOverflow }
-        })()`)) as {
-          rows: number
-          ifaces: number
-          overlay: boolean
-          fold: boolean
-          unsupported: boolean
-          mntOverflow: number
-        }
-        checks.push(['真机：磁盘行渲染', dom.rows > 0, `${dom.rows} 行`])
-        checks.push(['真机：滤掉 docker 分层挂载', !dom.overlay, ''])
-        checks.push(['真机：业务网卡渲染', dom.ifaces > 0, `${dom.ifaces} 张`])
-        checks.push(['真机：虚拟网卡折叠', dom.fold === true, ''])
-        checks.push(['真机：采到了系统信息', !dom.unsupported, ''])
-        checks.push([
-          '真机：挂载点长路径不溢出（换行显示）',
-          dom.mntOverflow === 0,
-          `${dom.mntOverflow} 个单元格溢出`
-        ])
-
-        // 真机 206 的挂载点都不长，断行行为测不出来：临时把第一个挂载点换成
-        // 64 位容器 id 级别的超长路径，验证 overflow-wrap 真的按字符断行（测完还原）。
-        const wrapProbe = (await js(`(() => {
-          const mnt = document.querySelector('.sys .c-mnt .mnt')
-          if (!mnt) return { ok: false }
-          const original = mnt.textContent
-          mnt.textContent = '/data/housenexus.docker/containers/f797bd2030bef18cb5336ab424bdf18e724f5e8a99684acdcddfe4bdd118cf6/mounts/shm'
-          const fit = mnt.scrollWidth <= mnt.clientWidth + 1
-          const height = mnt.getBoundingClientRect().height
-          mnt.textContent = original
-          return { ok: fit, height: Math.round(height), style: getComputedStyle(mnt).overflowWrap }
-        })()`)) as { ok: boolean; height?: number; style?: string }
-        checks.push([
-          '真机：注入超长路径后按字符断行',
-          wrapProbe.ok === true,
-          `overflow-wrap=${wrapProbe.style ?? '无'}，断行后高度=${wrapProbe.height ?? '?'}px`
-        ])
-
-        // 定时任务 UI：行要渲染出来、标准表达式要有中文翻译、超长命令不允许横向溢出
-        const cronUi = (await js(`(() => {
-          const rows = [...document.querySelectorAll('.sys .cron-row')]
-          const descs = rows.filter((r) => (r.querySelector('.cron-desc')?.textContent || '').trim()).length
-          const overflow = rows.filter((r) => {
-            const c = r.querySelector('.cron-cmd')
-            return c && c.scrollWidth > c.clientWidth + 1
-          }).length
-          return { total: rows.length, descs, overflow }
-        })()`)) as { total: number; descs: number; overflow: number }
-        checks.push(['真机：定时任务行渲染', cronUi.total > 0, `${cronUi.total} 条`])
-        checks.push([
-          '真机：cron 表达式翻译成中文',
-          cronUi.descs > 0,
-          `${cronUi.descs}/${cronUi.total} 条有翻译`
-        ])
-        checks.push(['真机：命令长路径不溢出', cronUi.overflow === 0, `${cronUi.overflow} 条溢出`])
-        await wait(400)
-        // 定时任务区块在页面下半部，先滚过去再拍，否则截图里看不到
-        await js(`document.querySelector('.sys .cron-row')?.scrollIntoView({ block: 'center' })`)
-        await wait(400)
-        await shot('thshell-cron.png')
-        await wait(400)
-        await shot('thshell-sysinfo.png')
-        // 网络和会话在折叠线以下，滚到底再拍一张
-        await js(`(() => { const b = document.querySelector('.sys-body'); if (b) b.scrollTop = 99999; return 'ok' })()`)
-        await wait(400)
-        await shot('thshell-sysinfo-net.png')
-
-        // 折叠区要能展开：这里坏掉的话界面上看不出问题，只是"点了没反应"
-        await js(`document.querySelector('.sys .extra-toggle')?.click()`)
-        await wait(400)
-        const extraRows = (await js(`document.querySelectorAll('.sys .extra-row').length`)) as number
-        checks.push(['展开虚拟网卡', extraRows > 0, `${extraRows} 行`])
-        await shot('thshell-sysinfo-fold.png')
-
-        /**
-         * 未挂载磁盘：df 里根本不会出现它们，只能靠新增的 lsblk 扫描。
-         * 这台机器如果没有未挂载分区，"0 行 + 一句空态文案"就是正确结果。
-         */
-        const um = (await js(`(() => {
-          const box = document.querySelector('.sys .unmounted')
-          return {
-            exists: !!box,
-            rows: document.querySelectorAll('.sys .um-row').length,
-            err: document.querySelector('.sys .um-empty.err')?.textContent?.trim() || '',
-            empty: document.querySelector('.sys .um-empty:not(.err)')?.textContent?.trim() || ''
-          }
-        })()`)) as { exists: boolean; rows: number; err: string; empty: string }
-        checks.push(['未挂载磁盘区块存在', um.exists, ''])
-        checks.push(['未挂载扫描没有报错', !um.err, um.err || `行数=${um.rows}`])
-
-        // 网络配置弹窗：能打开、并且认得出这台机器用哪种方式管网络
-        await js(`(() => {
-          const b = [...document.querySelectorAll('.sys .iface .el-button')].find((x) =>
-            (x.textContent || '').includes('配置')
-          )
-          b?.click()
-          return 'ok'
-        })()`)
-        await wait(1600)
-        const netDlg = (await js(`(() => {
-          const d = [...document.querySelectorAll('.el-dialog')].find((x) =>
-            (x.textContent || '').includes('配置网络')
-          )
-          if (!d) return { open: false, chips: [], device: '' }
-          return {
-            open: true,
-            chips: [...d.querySelectorAll('.dlg-row .chip')].map((c) => (c.textContent || '').trim()),
-            device: d.querySelector('.dlg-row .dlg-v')?.textContent?.trim() || ''
-          }
-        })()`)) as { open: boolean; chips: string[]; device: string }
-        checks.push(['网络配置弹窗能打开', netDlg.open, netDlg.device])
-        checks.push([
-          '识别出网络管理方式',
-          netDlg.chips.length > 0 && !netDlg.chips.includes('未识别'),
-          netDlg.chips.join(' / ')
-        ])
-        await shot('thshell-syscfg.png')
-        // 关掉弹窗，别把遮罩留给后面的断言
-        await js(`(() => {
-          const d = [...document.querySelectorAll('.el-dialog')].find((x) =>
-            (x.textContent || '').includes('配置网络')
-          )
-          d?.querySelector('.el-dialog__headerbtn')?.click()
-          return 'ok'
-        })()`)
-        await wait(500)
-
-        let failed = 0
-        for (const [name, ok, detail] of checks) {
-          if (!ok) failed += 1
-          console.log(`[smoke] ${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ': ' + detail : ''}`)
-        }
-        console.log(`[smoke] sys ${failed ? failed + ' 项失败' : '全部通过'}`)
-
-        finish()
-        return
-      }
 
       // metrics 模式：拿一段真实格式的 /proc 输出喂给采集器，验证解析。
       // 这类"整段输出拼接 + split 取值"的代码最容易静默解析成 0，
@@ -8857,7 +8960,7 @@ function createWindow(): void {
           if (!box) return null
           const kids = [...box.children]
           return {
-            last: kids[kids.length - 1]?.getAttribute('title') || '',
+            last: kids[kids.length - 1]?.getAttribute('aria-label') || '',
             prev: (kids[kids.length - 2]?.className || '')
           }
         })()`)) as { last: string; prev: string } | null
@@ -8888,7 +8991,8 @@ function createWindow(): void {
           const b = document.querySelector('.menubar .mb')
           if (!b) return null
           return {
-            title: b.getAttribute('title') || '',
+            // 原生 title 已换成 el-tooltip，可访问名改挂 aria-label（系统白条不出现在产品里）
+            title: b.getAttribute('aria-label') || '',
             text: (b.textContent || '').trim(),
             hasIcon: !!b.querySelector('.el-icon')
           }
@@ -8935,7 +9039,7 @@ function createWindow(): void {
           const b = document.querySelector('.menubar .mb')
           if (!b) return null
           return {
-            title: b.getAttribute('title') || '',
+            title: b.getAttribute('aria-label') || '',
             text: (b.textContent || '').trim(),
             hasIcon: !!b.querySelector('.el-icon')
           }
@@ -8955,7 +9059,7 @@ function createWindow(): void {
           '展开后按钮回到「收起」，且没多出一颗',
           (await js(`(() => {
             const bs = [...document.querySelectorAll('.menubar .mb')]
-            return bs.length === 1 && (bs[0].getAttribute('title') || '').includes('收起侧边栏')
+            return bs.length === 1 && (bs[0].getAttribute('aria-label') || '').includes('收起侧边栏')
           })()`)) as boolean,
           ''
         )
@@ -9031,10 +9135,10 @@ function createWindow(): void {
         await shot('thshell-bar-dropdown-tint.png')
 
         // 「配置」已经从下拉里拿掉了 —— 齿轮就贴在旁边，重复一项只会让人多想一秒
-        // 按 title 精确定位：打赏按钮加进来后，操作区最后一颗不再是齿轮
+        // 按 aria-label 精确定位：打赏按钮加进来后，操作区最后一颗不再是齿轮
         await js(`(() => {
           const b = [...document.querySelectorAll('.actions > button.el-button')]
-            .find((x) => (x.getAttribute('title') || '').includes('设置'))
+            .find((x) => (x.getAttribute('aria-label') || '').includes('设置'))
           b?.click()
         })()`)
         await wait(700)
@@ -9081,7 +9185,7 @@ function createWindow(): void {
         // 打赏：标题栏最后一个圆按钮点了要弹收款码，图片必须真的加载出来（不是碎图）
         await js(`(() => {
           const b = [...document.querySelectorAll('.actions > button.el-button')]
-            .find((x) => (x.getAttribute('title') || '').includes('打赏'))
+            .find((x) => (x.getAttribute('aria-label') || '').includes('打赏'))
           b?.click()
         })()`)
         await wait(700)
@@ -9435,7 +9539,8 @@ function createWindow(): void {
             rows: rows.length,
             counts: rows.map((r) => r.querySelectorAll('.ctl .c-btn').length),
             titles: rows.flatMap((r) =>
-              [...r.querySelectorAll('.ctl .c-btn')].map((b) => b.getAttribute('title') || '')
+              // 提示已经换成 el-tooltip（原生 title 是系统白条），可访问名挂在 aria-label 上
+              [...r.querySelectorAll('.ctl .c-btn')].map((b) => b.getAttribute('aria-label') || '')
             )
           }
         })()`)) as { rows: number; counts: number[]; titles: string[] }
@@ -9459,7 +9564,7 @@ function createWindow(): void {
             .find((r) => r.textContent.includes('database-2026-11-09.tar.gz'))
           return {
             text: (row?.textContent || '').replace(/\\s+/g, ' ').trim(),
-            title: row?.querySelector('.ctl .c-btn')?.getAttribute('title') || ''
+            title: row?.querySelector('.ctl .c-btn')?.getAttribute('aria-label') || ''
           }
         })()`)) as { text: string; title: string }
         push('暂停后状态显示「已暂停」', pausedRow.text.includes('已暂停'), pausedRow.text.slice(0, 60))
@@ -9544,6 +9649,46 @@ function createWindow(): void {
           ''
         )
 
+        /**
+         * 「清空」按钮必须真的能弹出确认气泡。
+         *
+         * 这里出过事故：为了把原生 title 统一换成 el-tooltip，按钮外面套了一层 tooltip，
+         * 而 el-popconfirm 要求 #reference 是**真实 DOM 元素** —— 中间隔一层组件后它拿不到
+         * 触发元素，点下去什么都不发生（气泡不出来、也没有报错，全靠肉眼发现）。
+         * 用真实点击而不是合成 click：连"按钮有没有被别的层盖住"一起验。
+         */
+        const clearBtn = (await js(`(() => {
+          const b = document.querySelector('.dock .h-btn')
+          if (!b) return null
+          const r = b.getBoundingClientRect()
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }
+        })()`)) as { x: number; y: number } | null
+        let confirmShown = false
+        if (clearBtn) {
+          const wc = mainWindow!.webContents
+          wc.sendInputEvent({ type: 'mouseMove', x: clearBtn.x, y: clearBtn.y })
+          await wait(80)
+          wc.sendInputEvent({ type: 'mouseDown', x: clearBtn.x, y: clearBtn.y, button: 'left', clickCount: 1 })
+          await wait(40)
+          wc.sendInputEvent({ type: 'mouseUp', x: clearBtn.x, y: clearBtn.y, button: 'left', clickCount: 1 })
+          await wait(600)
+          confirmShown = (await js(`(() => {
+            const poppers = [...document.querySelectorAll('.el-popper')]
+            return poppers.some(
+              (p) => p.offsetParent !== null && p.textContent.includes('清空全部传输记录')
+            )
+          })()`)) as boolean
+          // 点「取消」收场：记录还在，后面的排版断言不受影响
+          await js(`(() => {
+            const btn = [...document.querySelectorAll('.el-popper button')]
+              .find((b) => b.textContent.trim() === '取消')
+            btn?.click()
+            return !!btn
+          })()`)
+          await wait(350)
+        }
+        push('点「清空」弹出确认气泡', !!clearBtn && confirmShown, clearBtn ? '' : '按钮不在')
+
         // 排版这种事用眼睛看每回说法都不一样，直接量：进度条和它那行的数字中心对不上，
         // 就说明 flex 被挤换行了（数字掉到条下面，一行变两行）
         // 「不用滚」只能量前 4 行：用户真实历史攒到十几条时整块本来就该滚，
@@ -9589,7 +9734,10 @@ function createWindow(): void {
           await wait(200)
           const items = (await js(`[...document.querySelectorAll('body > .ctx-menu .ctx-item')]
             .map((e) => e.textContent.trim())`)) as string[]
-          return { opened, items }
+          // 连分隔线一起取：只有一项的菜单顶上不该出现一条横线
+          const parts = (await js(`[...(document.querySelector('body > .ctx-menu')?.children || [])]
+            .map((e) => e.className)`)) as string[]
+          return { opened, items, parts }
         }
 
         const dlMenu = await menuFor('delete-me.tar.gz')
@@ -9608,6 +9756,13 @@ function createWindow(): void {
           '上传记录不显示「在资源管理器中打开」',
           upMenu.opened && !upMenu.items.some((t) => t.includes('在资源管理器中打开')),
           upMenu.items.join(' | ')
+        )
+        // 只有一个菜单项时最容易露馅：DOM 里如果留着前置的 .ctx-sep，
+        // 菜单顶上就会凭空多一道横线（除了一行字什么都没有）
+        push(
+          '只有一项的菜单不留空分隔线',
+          upMenu.parts.length === 1 && upMenu.parts[0].includes('ctx-item'),
+          upMenu.parts.join(' | ')
         )
 
         // 菜单跟着最近一次右键的行走，删之前要重新右键目标行
@@ -9887,6 +10042,32 @@ function registerIpc(): void {
     killProcess((command) => ssh.exec(sessionId, command), pid, force)
   )
 
+  /**
+   * sudo 授权：密码只在主进程内存里留一份，用于「免密 sudo 不通」的机器。
+   *
+   * 交互式终端里敲 `sudo -v` 也能达到同样效果（时间戳共享），但那要求用户自己想到；
+   * 这里给一个显式入口，验证成功后本次会话内的所有提权操作都能直接过。
+   */
+  register('ssh:sudo-state', async (sessionId: string) => ({
+    // root 会话不需要提权入口（进去也只会看到「当前账号就是 root」），
+    // 界面据此把这颗按钮整个藏掉，别让它常驻在那儿占地方
+    isRoot: await ssh.isRoot(sessionId),
+    granted: ssh.hasSudoPassword(sessionId)
+  }))
+  register('ssh:sudo-grant', (sessionId: string, password: string) => {
+    const pw = String(password ?? '')
+    if (!pw) {
+      ssh.setSudoPassword(sessionId, '')
+      return { ok: false, message: '密码不能为空' }
+    }
+    const r = ssh.verifySudo(sessionId, pw)
+    // 服务页把「没有免密 sudo」缓存过一次，授权成功后必须让缓存失效，否则还是点不动
+    void r.then((res) => {
+      if (res.ok) clearServiceState(sessionId)
+    })
+    return r
+  })
+
   // ---------- 系统页上的写操作：挂盘 / 配网 ----------
   /**
    * mount 一个卡住的设备（网络盘、坏道盘）会让 exec 永远不回话，
@@ -10122,6 +10303,16 @@ function registerIpc(): void {
 
   register('docker:image-import', async (sessionId: string, localPath: string) => {
     const name = path.basename(localPath)
+    // 最常见的一次误操作：把 Compose 项目的导出包（files/ + restore.sh + images.tar）
+    // 当成镜像包丢进来。docker load 只会抛一句英文路径错，看不出是选错了文件，
+    // 这里提前认出来，直接告诉用户该走 restore.sh。
+    if (inspectImageArchive(localPath) === 'compose') {
+      throw new Error(
+        '这是 Compose 项目的导出包，不是镜像包（里面是 compose 文件和 restore.sh）。' +
+          '请用「文件」页签把 tar.gz 上传到目标机，解压后执行 sh restore.sh —— ' +
+          '它会先 docker load 里面的 images.tar，再按原项目名把容器起起来。'
+      )
+    }
     const transferId = `img-${randomUUID().replace(/-/g, '')}`
     const label = `正在导入镜像 ${name}…`
     const doneLabel = `已导入镜像 ${name}`
@@ -10164,6 +10355,183 @@ function registerIpc(): void {
     dockerRemoveVolume(dock(sessionId), name)
   )
   register('docker:compose', (sessionId: string) => dockerCompose(dock(sessionId)))
+  register('docker:compose-services', (sessionId: string, project: string) =>
+    dockerComposeServices(dock(sessionId), project)
+  )
+  register(
+    'docker:compose-action',
+    (sessionId: string, req: { name: string; configFiles: string[]; action: any }) =>
+      dockerComposeAction(dock(sessionId), {
+        name: String(req?.name || ''),
+        configFiles: Array.isArray(req?.configFiles) ? req.configFiles.map(String) : [],
+        action: req?.action
+      })
+  )
+
+  /** 导出前探测：这个项目用了哪些镜像、共多大、有没有配置文件不在服务器上 */
+  register(
+    'docker:compose-info',
+    async (sessionId: string, name: string, configFiles: string) =>
+      composeProjectInfo(dock(sessionId), name, configFiles || '')
+  )
+
+  /**
+   * 导出一个 Compose 项目。
+   *
+   * 三段：远程 /tmp 拼目录 → `tar -czf` 落一份包（`wc -c` 拿真实字节）→ SFTP 下载。
+   * 落盘这一步是为了让进度条有真分母：gzip 压完才知道最终多大，压与传重叠时没法报百分比。
+   * /tmp 放不下整包时退回 `tar -czf -` 边压边传，总量未知但至少能导出来。
+   * docker save 与打包阶段没有字节流动，靠心跳帧把「在做什么」写到进度条上，
+   * 否则用户看到的是 0% 静止好几分钟。
+   */
+  register(
+    'docker:compose-export',
+    async (
+      sessionId: string,
+      req: { name: string; configFiles: string; status?: string; includeImages?: boolean },
+      localPath: string
+    ) => {
+      const transferId = `cmp-${randomUUID().replace(/-/g, '')}`
+      const label = `正在导出 Compose 项目 ${req.name}…`
+      const doneLabel = `已导出 Compose 项目 ${req.name}`
+      const stage = imageStageProgress(
+        transferId,
+        sessionId,
+        label,
+        `docker compose ${req.name}`,
+        localPath
+      )
+      emitProgress(stage)
+
+      const startedAt = Date.now()
+      let phase = '收集项目文件'
+      let plan: ComposeBundlePlan | undefined
+      let streamStarted = false
+      const heartbeat = setInterval(() => {
+        const secs = Math.round((Date.now() - startedAt) / 1000)
+        emitProgress({ ...stage, filename: `${label.replace(/…$/, '')} · ${phase}（${secs}s）` })
+      }, 1500)
+
+      try {
+        plan = await prepareComposeBundle(dock(sessionId), req, {
+          includeImages: !!req.includeImages,
+          onStep: (_step, message) => {
+            phase = message
+          }
+        })
+
+        /*
+         * 先在服务器上把整包打出来，拿到真实字节数再下载。
+         *
+         * 之前是 `tar -czf -` 直连 stdout，压缩与下载重叠，总量无从得知，只能显示
+         * 「已传多少 + 速度」。现在牺牲一份 /tmp 空间换真实百分比：压完 `wc -c`，
+         * 这个字节数就是下载进度条的分母。空间不够时 packComposeBundle 返回 null，
+         * 退回流式，不让导出直接失败。
+         */
+        phase = '打包归档（tar.gz）'
+        const packed = await packComposeBundle(dock(sessionId), plan.dir, plan.estimatedBytes)
+        clearInterval(heartbeat)
+
+        if (packed) {
+          // 取 sftp 也可能失败（会话刚断），这时 streamStarted 还是 false，
+          // catch 里会补一帧失败 —— 否则底部会留一条永远转圈的记录
+          const sftp = await ssh.getSftp(sessionId)
+          streamStarted = true
+          // 先发一帧带真实总量：下载刚起步界面就有 0/N，不会先走条纹再跳成百分比
+          emitProgress({
+            ...stage,
+            total: packed.bytes,
+            filename: `${label.replace(/…$/, '')} · ${formatBundleBytes(packed.bytes)}`
+          })
+          await downloadRemote(
+            sftp,
+            packed.archive,
+            localPath,
+            (p) =>
+              emitProgress({
+                ...p,
+                filename: p.done ? doneLabel : label,
+                // 记录里不要出现 /tmp/thshell-compose-xxxx.tar.gz 这种临时路径
+                from: `compose ${req.name}`
+              }),
+            sessionId,
+            transferId
+          )
+          return localPath
+        }
+
+        // /tmp 放不下整包：退回边压边传，总量未知（界面显示条纹 + 已传字节）
+        streamStarted = true
+        await exportImageStream({
+          sessionId,
+          transferId,
+          filename: label,
+          doneLabel,
+          from: `compose ${req.name}`,
+          to: localPath,
+          direction: 'download',
+          total: 0,
+          localPath,
+          command: plan.streamCommand,
+          openExec: (sid, cmd) => ssh.openExec(sid, cmd),
+          onProgress: emitProgress
+        })
+        return localPath
+      } catch (err) {
+        clearInterval(heartbeat)
+        if (!streamStarted) {
+          emitProgress({
+            ...stage,
+            filename: `${label.replace(/…$/, '')} · 失败`,
+            done: true,
+            error: err instanceof Error ? err.message : String(err)
+          })
+        }
+        if (err instanceof TransferCanceled) return ''
+        throw err
+      } finally {
+        clearInterval(heartbeat)
+        // 大文件全在这里清：失败/取消也要删，否则 /tmp 会留下十几 GB 的 images.tar
+        if (plan) {
+          try {
+            await dock(sessionId)(plan.cleanup)
+          } catch {
+            /* 会话已断，远端目录留给下次同机清理 */
+          }
+        }
+      }
+    }
+  )
+  /**
+   * 导入 Compose 项目。
+   *
+   * 归档经 SFTP 落到远端 /tmp，再由 compose-import.ts 解包 → 还原文件 → docker load →
+   * docker compose up -d → 查容器。上传走统一传输通道（底部「传输」有进度、可取消），
+   * 步骤回执另走 docker:compose-import-step，界面用同一条 Steps 显示走到哪一步。
+   */
+  register(
+    'docker:compose-import',
+    async (sessionId: string, req: { localPath: string; targetDir?: string }) => {
+      const localPath = String(req?.localPath || '')
+      if (!localPath) throw new Error('没有选择要导入的归档')
+      const sftp = await ssh.getSftp(sessionId)
+      const transferId = `cmpimp-${randomUUID().replace(/-/g, '')}`
+      try {
+        return await importComposeProject(dock(sessionId), localPath, {
+          targetDir: req?.targetDir ? String(req.targetDir) : '',
+          onStep: (step, message) =>
+            safeSend('docker:compose-import-step', { sessionId, step, message }),
+          upload: async (from, to) => {
+            await uploadLocal(sftp, from, to, emitProgress, sessionId, transferId)
+          }
+        })
+      } catch (err) {
+        if (err instanceof TransferCanceled) throw new Error('已取消导入')
+        throw err
+      }
+    }
+  )
+
   register('docker:prune', (sessionId: string, target: any) => dockerPrune(dock(sessionId), target))
 
   // ---------- SFTP ----------
@@ -10185,7 +10553,9 @@ function registerIpc(): void {
         // 名字去掉「（N 个文件）」后缀，列表里这一列要短
         name: p.filename.replace(/（\d+ 个文件）$/, ''),
         dir: p.dir,
-        size: p.total,
+        // 实际传输字节优先：total 可能是估算的分母（Compose 导出按镜像原始大小估，
+        // 而落盘的是 gzip 包），拿它当文件大小会跟资源管理器差好几倍
+        size: p.transferred || p.total,
         at: Date.now(),
         ms: p.elapsed,
         error: p.error,
@@ -10327,6 +10697,30 @@ function registerIpc(): void {
       return true
     }
   })
+
+  // ---------- 远端权限（属性 → 安全 的 Linux 版） ----------
+  register('sftp:perm-info', async (sessionId: string, remotePath: string) => {
+    const sftp = await ssh.getSftp(sessionId)
+    return readRemotePerm((cmd) => ssh.exec(sessionId, cmd), remotePath, sftp)
+  })
+  register('sftp:perm-apply', async (sessionId: string, req: any) => {
+    const sftp = await ssh.getSftp(sessionId)
+    return applyRemotePerm(
+      (cmd) => ssh.exec(sessionId, cmd),
+      {
+        path: String(req?.path || ''),
+        mode: req?.mode === undefined || req?.mode === null ? undefined : req.mode,
+        owner: req?.owner === undefined ? undefined : String(req.owner),
+        group: req?.group === undefined ? undefined : String(req.group),
+        recursive: req?.recursive === true
+      },
+      sftp
+    )
+  })
+  // 属主 / 属组下拉候选：读 /etc/passwd、/etc/group，读不到就空列表（前端退回纯输入）
+  register('sftp:ids', async (sessionId: string) =>
+    listRemoteIds((cmd) => ssh.exec(sessionId, cmd))
+  )
 
   // ---------- 本地文件 ----------
   register('local:home', () => localHome())

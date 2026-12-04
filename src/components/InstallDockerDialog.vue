@@ -1,9 +1,23 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Connection, InfoFilled, WarnTriangleFilled } from '@element-plus/icons-vue'
+import { InfoFilled, WarnTriangleFilled } from '@element-plus/icons-vue'
+import StepFlow, { type FlowStep } from './StepFlow.vue'
 import type { ConfigResult, DockerInstallProbe, DockerInstallStep } from '../../electron/types'
 import { cleanError } from '../stores/app'
+
+/** 与 docker-installer.ts 里 installDocker 的 emit 一一对应；replace 只有覆盖安装才走 */
+const FLOW: FlowStep[] = [
+  { key: 'prepare', label: '准备目录' },
+  { key: 'upload', label: '上传安装包' },
+  { key: 'replace', label: '备份旧版' },
+  { key: 'install', label: '安装程序' },
+  { key: 'detect', label: '检测驱动' },
+  { key: 'config', label: '写入配置' },
+  { key: 'service', label: '注册服务' },
+  { key: 'start', label: '启动服务' },
+  { key: 'verify', label: '校验引擎' }
+]
 
 const props = defineProps<{
   modelValue: boolean
@@ -22,6 +36,8 @@ const confirmed = ref(false)
 /** 已装旧版时的选择：覆盖成内置版本 / 不装，继续用现有引擎 */
 const mode = ref<'replace' | 'skip'>('replace')
 const steps = ref<DockerInstallStep[]>([])
+/** 步骤条当前格；只认 FLOW 里的 key，rollback / done 这些收尾回执不参与 */
+const currentStep = ref('')
 const result = ref<ConfigResult | null>(null)
 let unsubscribe: (() => void) | null = null
 
@@ -42,6 +58,7 @@ async function loadProbe() {
   probe.value = null
   result.value = null
   steps.value = []
+  currentStep.value = ''
   confirmed.value = false
   mode.value = 'replace'
   try {
@@ -60,7 +77,9 @@ watch(
       void loadProbe()
       unsubscribe?.()
       unsubscribe = window.api.docker.onInstallStep((p) => {
-        if (p.sessionId === props.sessionId) steps.value.push(p)
+        if (p.sessionId !== props.sessionId) return
+        if (FLOW.some((s) => s.key === p.step)) currentStep.value = p.step
+        steps.value.push(p)
       })
     } else {
       unsubscribe?.()
@@ -84,6 +103,7 @@ const canInstall = computed(
     !installing.value &&
     (!probe.value.installed || mode.value === 'replace')
 )
+
 /** 选择不安装、继续用现有引擎：把主按钮换成说明，别给一个点不动的灰按钮 */
 const skipping = computed(
   () => !!probe.value && probe.value.installed && mode.value === 'skip' && !hasBlockers.value
@@ -93,12 +113,32 @@ const skipping = computed(
 const isReplace = computed(() => !!probe.value?.installed && mode.value === 'replace')
 /** 跑完之后 probe 不会再变，用它决定结果提示写「重装成功」还是「安装成功」 */
 const ranReplace = computed(() => !!probe.value?.installed)
+/** 装成功了：重装/重新检查这两个按钮全部收掉，只留一个「完成」，别让人再点一遍 */
+const succeeded = computed(() => result.value?.ok === true)
+
+/** 覆盖安装才多出「备份旧版」这一格，普通安装 8 格 */
+const flowSteps = computed<FlowStep[]>(() =>
+  ranReplace.value ? FLOW : FLOW.filter((s) => s.key !== 'replace')
+)
+
+/** 回滚时把出事的那一步标红；跑完看最终结果 */
+const flowState = computed<'ok' | 'error' | ''>(() => {
+  if (result.value) return result.value.ok ? 'ok' : 'error'
+  return steps.value.some((s) => s.step === 'rollback') ? 'error' : ''
+})
+
+/** 步骤条下面只留人话；预检就挂掉、一条事件都没有时退回主进程的完整日志 */
+const stepLog = computed(() => {
+  if (steps.value.length) return steps.value.map((s) => s.message)
+  return result.value ? result.value.log.split('\n').filter(Boolean) : []
+})
 
 async function startInstall() {
   if (!canInstall.value) return
   installing.value = true
   result.value = null
   steps.value = []
+  currentStep.value = ''
   try {
     const allowReplace = !!probe.value?.installed
     const r = await window.api.docker.installDocker(props.sessionId, allowReplace)
@@ -135,8 +175,8 @@ async function startInstall() {
         <el-icon><InfoFilled /></el-icon>
         <!-- 必须包一层：.intro 是 flex，裸文本 + code 会被拆成多个 flex 项，行内代码那一段会跳到右侧成两栏 -->
         <span>
-          使用应用内置的官方静态二进制安装，服务器无需联网、无需安装任何包管理器依赖。
-          安装会写入 <code>/usr/local/bin</code> 与 systemd，并重启 Docker 服务。
+          安装包已内置，服务器无需联网，也不用装任何依赖。
+          安装到 <code>/usr/local/bin</code>，并注册为开机自启的服务。
         </span>
       </div>
 
@@ -166,7 +206,19 @@ async function startInstall() {
         <div class="check" :class="probe.bundleReady ? 'ok' : 'bad'">
           <span class="ic">{{ probe.bundleReady ? '✓' : '!' }}</span>
           <span class="k">内置安装包</span>
-          <span class="v" :title="probe.bundleArch">{{ probe.bundleReady ? '已就绪' : '缺失' }}</span>
+          <span class="v" :title="probe.bundleArch">
+            {{
+              probe.bundleReady
+                ? `Docker ${probe.bundledVersion}` +
+                  (probe.bundleCompose ? ` + Compose ${probe.bundledComposeVersion}` : '（无 Compose）')
+                : '缺失'
+            }}
+          </span>
+        </div>
+        <div class="check" :class="probe.initSystem === 'none' ? 'warn' : 'ok'">
+          <span class="ic">{{ probe.initSystem === 'none' ? '!' : '✓' }}</span>
+          <span class="k">服务管理</span>
+          <span class="v">{{ probe.initLabel }}</span>
         </div>
       </div>
       <div class="os-line">系统：{{ probe.os }}</div>
@@ -181,7 +233,7 @@ async function startInstall() {
 
       <div v-if="probe.installed && !hasBlockers" class="choice">
         <div class="box-title"><el-icon><WarnTriangleFilled /></el-icon>服务器上已有 Docker，请选择</div>
-        <el-radio-group v-model="mode" :disabled="installing">
+        <el-radio-group v-model="mode" :disabled="installing || succeeded">
           <el-radio value="replace">
             覆盖为内置版本 {{ probe.bundledVersion }}
           </el-radio>
@@ -189,7 +241,7 @@ async function startInstall() {
         </el-radio-group>
         <ul v-if="mode === 'replace'" class="choice-hint">
           <li>停掉现有服务，取消它的开机自启</li>
-          <li>把 <code>/usr/local/bin</code> 下的二进制换成内置版本，重写 systemd 单元</li>
+          <li>把 <code>/usr/local/bin</code> 下的文件换成内置版本，重写服务定义</li>
           <li><b>数据目录 /var/lib/docker 不动</b>，镜像、容器、卷都保留</li>
           <li v-if="probe.installedKind === 'rpm' || probe.installedKind === 'deb'">
             现有 Docker 是{{ probe.installedKind === 'rpm' ? ' rpm/yum ' : ' deb/apt ' }}装的，
@@ -209,34 +261,41 @@ async function startInstall() {
         v-if="!hasBlockers && !skipping"
         v-model="confirmed"
         class="confirm"
-        :disabled="installing"
+        :disabled="installing || succeeded"
       >
         {{ probe.installed ? '已知晓将覆盖现有 Docker（保留数据目录）' : '已知晓将写入系统目录并启动 Docker 服务' }}
       </el-checkbox>
 
-      <div v-if="steps.length" class="steps">
-        <div class="box-title"><el-icon><Connection /></el-icon>{{ ranReplace ? '重装进度' : '安装进度' }}</div>
-        <div class="log">
-          <div v-for="(s, i) in steps" :key="i" class="step">[{{ s.step }}] {{ s.message }}</div>
-        </div>
-      </div>
+      <StepFlow
+        v-if="steps.length"
+        :steps="flowSteps"
+        :current="currentStep"
+        :state="flowState"
+        :log="stepLog"
+        :log-height="120"
+      />
       <div v-if="result" class="result" :class="result.ok ? 'ok' : 'bad'">
         {{ result.ok ? (ranReplace ? '重装成功' : '安装成功') : ranReplace ? '重装失败' : '安装失败' }}：{{ result.log.split('\n').slice(-1)[0] }}
       </div>
     </template>
 
     <template #footer>
-      <el-button :disabled="installing" @click="close">关闭</el-button>
-      <el-button v-if="!result" @click="loadProbe" :disabled="installing || probing">重新检查</el-button>
-      <el-button
-        v-if="!result && !skipping"
-        type="primary"
-        :loading="installing"
-        :disabled="!canInstall"
-        @click="startInstall"
-      >
-        {{ isReplace ? '开始重装' : '开始安装' }}
-      </el-button>
+      <template v-if="succeeded">
+        <el-button type="primary" @click="close">完成</el-button>
+      </template>
+      <template v-else>
+        <el-button :disabled="installing" @click="close">关闭</el-button>
+        <el-button @click="loadProbe" :disabled="installing || probing">重新检查</el-button>
+        <el-button
+          v-if="!skipping"
+          type="primary"
+          :loading="installing"
+          :disabled="!canInstall"
+          @click="startInstall"
+        >
+          {{ isReplace ? '开始重装' : '开始安装' }}
+        </el-button>
+      </template>
     </template>
   </el-dialog>
 </template>
@@ -293,12 +352,6 @@ ul.choice-hint { margin: 8px 0 0; padding-left: 16px; list-style: disc; }
 .choice-hint code { font-size: 11px; color: var(--accent); }
 .choice-hint .downgrade { color: var(--danger); }
 .confirm { margin-top: 14px; }
-.steps { margin-top: 14px; }
-.steps .log {
-  max-height: 190px; overflow: auto; padding: 8px 10px; border-radius: 6px;
-  background: var(--bg-base); font-family: var(--font-mono); font-size: 11px; line-height: 1.7;
-}
-.step { color: var(--text-2); }
 .result { margin-top: 12px; font-size: 12px; padding: 8px 10px; border-radius: 6px; }
 .result.ok { color: var(--success); background: var(--bg-soft); }
 .result.bad { color: var(--danger); background: var(--bg-soft); }

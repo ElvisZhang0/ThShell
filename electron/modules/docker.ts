@@ -1,4 +1,5 @@
 import type {
+  ComposeAction,
   DockerComposeProject,
   DockerContainer,
   DockerContainerDetail,
@@ -163,13 +164,9 @@ export async function dockerOverview(exec: ExecFn): Promise<DockerOverview> {
   }
 }
 
-/** 容器列表（含已停止的）。字段名来自 `docker ps --format json` 的 Go 模板输出 */
-export async function dockerContainers(exec: ExecFn): Promise<DockerContainer[]> {
-  const { stdout, stderr, code } = await exec(
-    `export LC_ALL=C; docker ps -a --format '{{json .}}' 2>&1`
-  )
-  if (code !== 0 && !stdout.includes('{')) throw new Error(stderr || stdout || '容器列表获取失败')
-  return jsonLines<Record<string, string>>(stdout).map((row) => ({
+/** `docker ps --format json` 的一行 → 容器对象（项目内服务列表也复用它） */
+function toContainer(row: Record<string, string>): DockerContainer {
+  return {
     id: row.ID ?? '',
     name: row.Names ?? '',
     image: row.Image ?? '',
@@ -182,7 +179,16 @@ export async function dockerContainers(exec: ExecFn): Promise<DockerContainer[]>
     networks: row.Networks ?? '',
     mounts: row.Mounts ?? '',
     labels: row.Labels ?? ''
-  }))
+  }
+}
+
+/** 容器列表（含已停止的）。字段名来自 `docker ps --format json` 的 Go 模板输出 */
+export async function dockerContainers(exec: ExecFn): Promise<DockerContainer[]> {
+  const { stdout, stderr, code } = await exec(
+    `export LC_ALL=C; docker ps -a --format '{{json .}}' 2>&1`
+  )
+  if (code !== 0 && !stdout.includes('{')) throw new Error(stderr || stdout || '容器列表获取失败')
+  return jsonLines<Record<string, string>>(stdout).map(toContainer)
 }
 
 export type ContainerAction = 'start' | 'stop' | 'restart' | 'pause' | 'unpause' | 'kill' | 'remove'
@@ -437,20 +443,131 @@ export async function dockerCompose(exec: ExecFn): Promise<DockerComposeProject[
 
 export type PruneTarget = 'container' | 'image' | 'volume' | 'builder' | 'all'
 
-/** 清理：容器/悬空镜像/未使用卷/构建缓存；all 走 docker system prune */
+/**
+ * 清理命令一览。
+ *
+ * image 走 -a（docker image prune -a）：连「有 tag 但没有任何容器在用」的镜像一起删。
+ * 只删悬空镜像（不带 -a）时，`docker system df` 里 Images 那行的「可回收」几乎不动 ——
+ * 因为那列是按 -a 的口径算的，用户点了清理发现数字没变会以为没生效。
+ * all 同样带 -a，跟「清理未用镜像」口径一致；但**不含未使用的卷**（要另加 --volumes），
+ * 卷里有数据，不能让「一键清理」顺手删掉，界面上也一直单列成红色按钮。
+ */
+const PRUNE_CMD: Record<PruneTarget, string> = {
+  container: 'docker container prune -f',
+  image: 'docker image prune -a -f',
+  volume: 'docker volume prune -f',
+  builder: 'docker builder prune -f',
+  all: 'docker system prune -a -f'
+}
+
+/** 清理：容器/镜像/未使用卷/构建缓存；all 走 docker system prune */
 export async function dockerPrune(exec: ExecFn, target: PruneTarget): Promise<string> {
-  const cmd =
-    target === 'all'
-      ? 'docker system prune -f'
-      : target === 'container'
-        ? 'docker container prune -f'
-        : target === 'image'
-          ? 'docker image prune -f'
-          : target === 'volume'
-            ? 'docker volume prune -f'
-            : 'docker builder prune -f'
+  const cmd = PRUNE_CMD[target]
+  if (!cmd) throw new Error(`不支持的清理类型：${String(target)}`)
   const { stdout, stderr, code } = await exec(`${cmd} 2>&1`)
   if (code !== 0) throw new Error((stderr || stdout).trim() || '清理失败')
   const lines = (stdout || stderr).trim().split('\n').filter(Boolean)
   return lines.slice(-4).join('\n')
+}
+
+/* ============================ Compose 项目操作 ============================ */
+
+const COMPOSE_VERB: Record<ComposeAction, string> = {
+  up: '启动',
+  down: '停止并移除',
+  restart: '重启',
+  stop: '停止',
+  start: '启动',
+  pull: '拉取镜像'
+}
+
+/**
+ * 项目名直接拼进命令行，必须先过白名单。
+ * Docker 自己的项目名规则就是 [a-z0-9][a-z0-9_.-]*，这里放宽到大写也允许
+ * （compose ls 里确实会出现大写，尤其是 -p 手动指定的）。
+ */
+function composeName(value: string): string {
+  const name = (value || '').trim()
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(name)) {
+    throw new Error(`非法的 Compose 项目名：${value}`)
+  }
+  return name
+}
+
+/**
+ * 配置文件列表 → `-f a -f b`。
+ *
+ * 只接受绝对路径：相对路径会随工作目录变化，而这里的工作目录不是 compose 文件所在目录；
+ * 换行必须拒掉，否则一个参数能变成两条命令。
+ */
+function composeFileArgs(files: string[]): string {
+  const out: string[] = []
+  for (const raw of files) {
+    const p = (raw || '').trim()
+    if (!p) continue
+    if (!p.startsWith('/') || /[\r\n]/.test(p)) {
+      throw new Error(`非法的 Compose 配置文件路径：${raw}`)
+    }
+    out.push(`-f ${sh(p)}`)
+  }
+  return out.join(' ')
+}
+
+/**
+ * 对一个 compose 项目执行操作。
+ *
+ * - `down` 只传 `-p`，不带 `-f`：配置文件可能已经从这台机器上删了（项目是别的机器部署过来的），
+ *   但容器和网络还是要能收掉。其余动作必须有 -f，否则 compose 找不到项目定义。
+ * - 兼容 v1：插件版是 `docker compose`，独立安装的旧版是 `docker-compose`，前缀在远端判一次。
+ */
+export async function dockerComposeAction(
+  exec: ExecFn,
+  req: { name: string; configFiles: string[]; action: ComposeAction }
+): Promise<string> {
+  const name = composeName(req.name)
+  const verb = COMPOSE_VERB[req.action]
+  if (!verb) throw new Error(`不支持的 Compose 操作：${String(req.action)}`)
+
+  const lines = [
+    'export LC_ALL=C',
+    'if docker compose version >/dev/null 2>&1; then DC="docker compose"; else DC="docker-compose"; fi'
+  ]
+
+  if (req.action === 'down') {
+    lines.push(`$DC -p ${sh(name)} down 2>&1; echo "rc=$?"`)
+  } else {
+    const files = composeFileArgs(req.configFiles || [])
+    if (!files) throw new Error('这个项目没有可用的 compose 配置文件，无法执行该操作')
+    const sub = req.action === 'up' ? 'up -d' : req.action
+    lines.push(`$DC -p ${sh(name)} ${files} ${sub} 2>&1; echo "rc=$?"`)
+  }
+
+  const { stdout } = await exec(lines.join('\n'))
+  const rc = /rc=(\d+)/.exec(stdout)?.[1]
+  const body = stdout.replace(/rc=\d+/, '').trim()
+  if (rc !== '0') {
+    const hint = /permission denied|Cannot connect to the Docker daemon/i.test(body)
+      ? '\n当前账号没有操作 Docker 的权限（不在 docker 组，或需要 sudo）。'
+      : ''
+    throw new Error(
+      `${verb} compose 项目 ${name} 失败${hint}\n${body.split('\n').slice(-6).join('\n')}`
+    )
+  }
+  // compose 成功时输出也很长（up 会列每个容器），界面上只需要能看懂的结果
+  return body || `${verb} ${name} 完成`
+}
+
+/** 项目下的服务（容器）列表。用 label 过滤而不是 `compose ps`：老版本不支持 --format json */
+export async function dockerComposeServices(
+  exec: ExecFn,
+  project: string
+): Promise<DockerContainer[]> {
+  const name = composeName(project)
+  const { stdout, stderr, code } = await exec(
+    `export LC_ALL=C; docker ps -a --filter ${sh(
+      `label=com.docker.compose.project=${name}`
+    )} --format '{{json .}}' 2>&1`
+  )
+  if (code !== 0 && !stdout.includes('{')) throw new Error(stderr || stdout || '项目容器获取失败')
+  return jsonLines<Record<string, string>>(stdout).map(toContainer)
 }

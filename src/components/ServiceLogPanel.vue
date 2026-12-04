@@ -214,9 +214,11 @@ onBeforeUnmount(() => {
       <el-checkbox v-model="follow" size="small">实时</el-checkbox>
       <el-button size="small" :icon="Refresh" :loading="busy" @click="load(true)">刷新</el-button>
       <el-button size="small" :icon="DocumentCopy" @click="copyAll">复制</el-button>
-      <button class="lg-x" title="关闭（Esc）" @click="emit('close')">
-        <el-icon><Close /></el-icon>
-      </button>
+      <el-tooltip content="关闭（Esc）" placement="bottom" :show-after="400">
+        <button class="lg-x" aria-label="关闭" @click="emit('close')">
+          <el-icon><Close /></el-icon>
+        </button>
+      </el-tooltip>
     </header>
 
     <!-- 权限限制 / 没有持久化日志这类事不是错误，但决定了「你能看到什么」，必须说出来 -->
@@ -226,7 +228,7 @@ onBeforeUnmount(() => {
       <div ref="bodyEl" class="lg-body" @scroll="onScroll">
         <div v-if="error" class="lg-state bad">{{ error }}</div>
         <div v-else-if="!view.length" class="lg-state">
-          {{ busy ? '读取中…' : '这个服务还没有日志（journalctl 没返回任何条目）' }}
+          {{ busy ? '读取中…' : '这个服务还没有日志' }}
         </div>
         <template v-else>
           <div v-for="(l, i) in view" :key="i" class="ln" :class="l.tone">

@@ -35,6 +35,39 @@ function sq(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/**
+ * Docker 服务的停 / 起 / 重启，按远端 init 系统分支。
+ *
+ * 之前这三处都写死 `systemctl`：Alpine（OpenRC）、Gentoo、CentOS 6（SysV）上
+ * 「改仓库地址」「迁 data-root」直接失败 —— 而这两页本来在装 Docker 那一步是认
+ * openrc/sysvinit 的，到了改配置反而不认，口径不一致。
+ *
+ * 停服是关键路径（停不下来就不能搬数据），所以认不出 init 时显式 `exit 1`，
+ * 让上层把真实原因报出来，而不是继续往下写配置。
+ */
+function serviceBranch(px: string, op: 'stop' | 'start' | 'restart'): string {
+  const systemd =
+    op === 'stop'
+      ? [`  ${px}systemctl stop docker.socket 2>/dev/null || true`, `  ${px}systemctl stop docker.service`]
+      : op === 'start'
+        ? [`  ${px}systemctl start docker.service`, `  ${px}systemctl start docker.socket 2>/dev/null || true`]
+        : [`  ${px}systemctl restart docker.service`]
+  const sysv = `  ${px}/etc/init.d/docker ${op}`
+  const openrc = `  ${px}rc-service docker ${op}`
+  return [
+    'if [ -d /run/systemd/system ]; then',
+    ...systemd,
+    'elif command -v rc-service >/dev/null 2>&1; then',
+    openrc,
+    'elif [ -x /etc/init.d/docker ]; then',
+    sysv,
+    'else',
+    '  echo "没有识别到 init 系统（systemd / OpenRC / SysV），无法控制 Docker 服务" >&2',
+    '  exit 1',
+    'fi'
+  ].join('\n')
+}
+
 /** 校验新 data-root：绝对路径、仅安全字符、不能带 .. 或就是根目录 */
 export function validateDataRoot(input: string): { ok: boolean; why: string } {
   const p = input.trim()
@@ -155,7 +188,8 @@ export async function applyRegistryConfig(
     emit(name, message)
     const r = await exec(cmd)
     if (r.code !== 0) {
-      const detail = (r.stderr || r.stdout).trim().slice(0, 500)
+      // stderr / stdout 可能是 undefined（连接中断、通道提前关闭），直接 .trim() 会盖掉真实错误
+      const detail = String(r.stderr || r.stdout || '').trim().slice(0, 500)
       throw new Error(`${message}失败${detail ? `：${detail}` : ''}`)
     }
     return r.stdout
@@ -191,12 +225,12 @@ export async function applyRegistryConfig(
           '备份 daemon.json…',
           `if [ -f ${sq(DAEMON_JSON)} ]; then ${px}cp -a ${sq(DAEMON_JSON)} ${sq(backup)} && echo YES; else echo NO; fi`
         )
-      ).stdout.trim() === 'YES'
+      ).trim() === 'YES'
 
     await run('write', '写入仓库配置…', writeDaemonConfigCommand(content, px))
 
     if (req.restart) {
-      await run('restart', '重启 Docker 服务使配置生效…', `${px}systemctl restart docker.service`)
+      await run('restart', '重启 Docker 服务使配置生效…', serviceBranch(px, 'restart'))
     } else {
       emit('restart', '未勾选重启，新配置要重启 Docker 后才生效')
     }
@@ -268,13 +302,16 @@ export async function changeDataRoot(
   let originalJson = ''
   let hadOriginal = false
   let dockerWasStopped = false
+  /** cp 真的开始跑过才提示"目标目录可能有残留"，否则这句会白白吓人一跳 */
+  let migrateStarted = false
   const backup = `${DAEMON_JSON}.bak.${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}`
 
   const run = async (name: string, message: string, cmd: string): Promise<string> => {
     emit(name, message)
     const r = await exec(cmd)
     if (r.code !== 0) {
-      const detail = (r.stderr || r.stdout).trim().slice(0, 500)
+      // stderr / stdout 可能是 undefined（连接中断、通道提前关闭），直接 .trim() 会盖掉真实错误
+      const detail = String(r.stderr || r.stdout || '').trim().slice(0, 500)
       throw new Error(`${message}失败${detail ? `：${detail}` : ''}`)
     }
     return r.stdout
@@ -338,7 +375,9 @@ export async function changeDataRoot(
     cfg['data-root'] = target
     const content = JSON.stringify(cfg, null, 2) + '\n'
 
-    // 备份原配置，回滚全靠它
+    // 备份原配置，回滚全靠它。
+    // run() 返回的就是 stdout 字符串（不是 exec 的结果对象），这里只能 .trim()，
+    // 写成 `(await run(...)).stdout.trim()` 会拿到 undefined 直接抛 TypeError
     backupCreated =
       (
         await run(
@@ -346,17 +385,14 @@ export async function changeDataRoot(
           '备份 daemon.json…',
           `if [ -f ${sq(DAEMON_JSON)} ]; then ${px}cp -a ${sq(DAEMON_JSON)} ${sq(backup)} && echo YES; else echo NO; fi`
         )
-      ).stdout.trim() === 'YES'
+      ).trim() === 'YES'
 
     // docker.socket 会按需把 docker 拉起来，必须一起停，否则搬数据时还在写
-    await run(
-      'stop',
-      '停止 Docker 服务与 socket（容器会短暂不可用）…',
-      [`${px}systemctl stop docker.socket 2>/dev/null || true`, `${px}systemctl stop docker.service`].join('\n')
-    )
+    await run('stop', '停止 Docker 服务与 socket（容器会短暂不可用）…', serviceBranch(px, 'stop'))
     dockerWasStopped = true
 
     if (req.migrate) {
+      migrateStarted = true
       await run(
         'migrate',
         `迁移 ${currentRoot} → ${target}（大目录可能要几分钟）…`,
@@ -367,11 +403,7 @@ export async function changeDataRoot(
     }
 
     await run('write', '写入 daemon.json…', writeDaemonConfigCommand(content, px))
-    await run(
-      'start',
-      '启动 Docker 服务…',
-      [`${px}systemctl start docker.service`, `${px}systemctl start docker.socket 2>/dev/null || true`].join('\n')
-    )
+    await run('start', '启动 Docker 服务…', serviceBranch(px, 'start'))
     dockerWasStopped = false
 
     // 以 docker info 的实际返回为准，不看配置文件自说自话
@@ -400,7 +432,7 @@ export async function changeDataRoot(
         await exec(`${px}rm -f ${sq(DAEMON_JSON)} && echo 已移除本次新建的 daemon.json`)
       }
       if (dockerWasStopped) {
-        await exec(`${px}systemctl start docker.service; ${px}systemctl start docker.socket 2>/dev/null || true`)
+        await exec(serviceBranch(px, 'start'))
         rollback.push('已重新启动 Docker 服务')
       }
     } catch (rbErr) {
@@ -408,7 +440,7 @@ export async function changeDataRoot(
         `回滚也失败：${rbErr instanceof Error ? rbErr.message : String(rbErr)}，请到服务器上手工处理`
       )
     }
-    if (req.migrate) rollback.push(`注意：目标目录 ${target} 中可能已有部分复制的数据，未自动删除`)
+    if (migrateStarted) rollback.push(`注意：目标目录 ${target} 中可能已有部分复制的数据，未自动删除`)
     return { ok: false, log: `${logs.join('\n')}\n${rollback.join('\n')}` }
   }
 }

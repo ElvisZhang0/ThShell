@@ -14,6 +14,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import zlib from 'node:zlib'
 import { StringDecoder } from 'node:string_decoder'
 import { pipeline } from 'node:stream/promises'
 import type { ClientChannel } from 'ssh2'
@@ -200,4 +201,66 @@ export async function importImageStream(init: ImageStreamInit): Promise<string> 
     if (cap.code !== 0) throw new Error(imageError('docker load', cap))
     return cap.stdout.trim()
   })
+}
+
+/* ---------------- 归档嗅探：这是镜像包还是 Compose 项目包 ---------------- */
+
+/** docker save 的顶层条目：新格式 manifest.json，老格式 repositories，containerd 存储是 OCI */
+const IMAGE_ENTRY = /(^|\/)(manifest\.json|repositories|oci-layout|index\.json)$/
+/** Compose 导出包的顶层条目（见 compose-export.ts 的目录结构） */
+const COMPOSE_ENTRY = /(^|\/)(MANIFEST\.json|restore\.sh|images\.tar)$|^\.?\/?files(\/|$)/
+
+/** 顺着 tar 的头块走，只取前几个条目名；遇到第一个大文件就停（镜像层有几个 G，不往下翻） */
+function tarEntryNames(buf: Buffer): string[] {
+  const names: string[] = []
+  let off = 0
+  while (names.length < 4 && off + 512 <= buf.length) {
+    const name = buf.toString('utf8', off, off + 100).replace(/\0[\s\S]*$/, '').trim()
+    if (!name) break
+    names.push(name)
+    // size 在头块的 124..136，八进制 11 位；用它的位置推算下一个头块
+    const raw = buf.toString('ascii', off + 124, off + 136).replace(/\0[\s\S]*$/, '').trim()
+    const size = parseInt(raw, 8)
+    if (!Number.isFinite(size) || size < 0) break
+    off += 512 + Math.ceil(size / 512) * 512
+  }
+  return names
+}
+
+/**
+ * 看一眼文件头部，判断是 `docker save` 的镜像归档还是 ThShell 导出的 Compose 项目包。
+ *
+ * 两者都是 .tar / .tar.gz，用户在「导入镜像」里很容易选错；错了以后 docker load 只会抛
+ * `open /var/lib/docker/tmp/docker-import-xxx/files: no such file or directory`——
+ * 一句英文，完全看不出是「选错文件」。
+ *
+ * 只读前 16KB：gzip 用 Z_SYNC_FLUSH 解，输入被截断也不报错，够看清目录结构，
+ * 不会为了判断格式把几百 MB 读进来。判不准一律 unknown，交给 docker load 自己报错，
+ * 免得拦错别的归档。
+ */
+export function inspectImageArchive(file: string): 'image' | 'compose' | 'unknown' {
+  let fd = -1
+  try {
+    fd = fs.openSync(file, 'r')
+    const raw = Buffer.alloc(16 * 1024)
+    const n = fs.readSync(fd, raw, 0, raw.length, 0)
+    if (n <= 0) return 'unknown'
+    let head: Buffer = raw.subarray(0, n)
+    if (head.length > 2 && head[0] === 0x1f && head[1] === 0x8b) {
+      try {
+        head = zlib.gunzipSync(head, { finishFlush: zlib.constants.Z_SYNC_FLUSH })
+      } catch {
+        return 'unknown'
+      }
+    }
+    const names = tarEntryNames(head)
+    if (!names.length) return 'unknown'
+    if (names.some((x) => COMPOSE_ENTRY.test(x))) return 'compose'
+    if (names.some((x) => IMAGE_ENTRY.test(x))) return 'image'
+    return 'unknown'
+  } catch {
+    return 'unknown'
+  } finally {
+    if (fd >= 0) fs.closeSync(fd)
+  }
 }

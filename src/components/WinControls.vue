@@ -24,40 +24,48 @@ const emit = defineEmits<{
   <!-- 冒泡必须掐断：最小化后整条标题栏是"点一下展开"，点到这里的按钮不该顺手展开 -->
   <div class="win-ctl" @click.stop @dblclick.stop>
     <!-- 收起状态下这颗变成"展开"：没有它就只能靠点标题栏，等于藏了个功能 -->
-    <button v-if="props.minned" class="wc" title="展开（内容还在）" @click="emit('restore')">
-      <svg class="g" viewBox="0 0 10 10" aria-hidden="true">
-        <rect x="0.5" y="3.5" width="6" height="6" />
-        <path d="M3.5 3.5v-3h6v6h-3" />
-      </svg>
-    </button>
-
-    <template v-else>
-      <button class="wc" title="最小化到右下角（内容不丢）" @click="emit('minimize')">
+    <el-tooltip v-if="props.minned" content="展开（内容还在）" placement="bottom" :show-after="400">
+      <button class="wc" aria-label="展开" @click="emit('restore')">
         <svg class="g" viewBox="0 0 10 10" aria-hidden="true">
-          <path d="M0.5 5.5h9" />
-        </svg>
-      </button>
-      <button
-        class="wc"
-        :title="props.maximized ? '还原窗口' : '最大化'"
-        @click="emit('toggle-max')"
-      >
-        <!-- 最大化是一个空心方框；已经是最大化时换成"两个错开的方框" -->
-        <svg v-if="!props.maximized" class="g" viewBox="0 0 10 10" aria-hidden="true">
-          <rect x="0.5" y="0.5" width="9" height="9" />
-        </svg>
-        <svg v-else class="g" viewBox="0 0 10 10" aria-hidden="true">
           <rect x="0.5" y="3.5" width="6" height="6" />
           <path d="M3.5 3.5v-3h6v6h-3" />
         </svg>
       </button>
+    </el-tooltip>
+
+    <template v-else>
+      <el-tooltip content="最小化到右下角（内容不丢）" placement="bottom" :show-after="400">
+        <button class="wc" aria-label="最小化" @click="emit('minimize')">
+          <svg class="g" viewBox="0 0 10 10" aria-hidden="true">
+            <path d="M0.5 5.5h9" />
+          </svg>
+        </button>
+      </el-tooltip>
+      <el-tooltip :content="props.maximized ? '还原窗口' : '最大化'" placement="bottom" :show-after="400">
+        <button
+          class="wc"
+          :aria-label="props.maximized ? '还原窗口' : '最大化'"
+          @click="emit('toggle-max')"
+        >
+          <!-- 最大化是一个空心方框；已经是最大化时换成"两个错开的方框" -->
+          <svg v-if="!props.maximized" class="g" viewBox="0 0 10 10" aria-hidden="true">
+            <rect x="0.5" y="0.5" width="9" height="9" />
+          </svg>
+          <svg v-else class="g" viewBox="0 0 10 10" aria-hidden="true">
+            <rect x="0.5" y="3.5" width="6" height="6" />
+            <path d="M3.5 3.5v-3h6v6h-3" />
+          </svg>
+        </button>
+      </el-tooltip>
     </template>
 
-    <button class="wc close" title="关闭" @click="emit('close')">
-      <svg class="g" viewBox="0 0 10 10" aria-hidden="true">
-        <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" />
-      </svg>
-    </button>
+    <el-tooltip content="关闭" placement="bottom" :show-after="400">
+      <button class="wc close" aria-label="关闭" @click="emit('close')">
+        <svg class="g" viewBox="0 0 10 10" aria-hidden="true">
+          <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" />
+        </svg>
+      </button>
+    </el-tooltip>
   </div>
 </template>
 
