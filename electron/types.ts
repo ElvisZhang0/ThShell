@@ -843,6 +843,62 @@ export interface DockerContainer {
   networks: string
   mounts: string
   labels: string
+  /**
+   * 重启策略：no / always / on-failure / unless-stopped。
+   * `docker ps` 的 format 模板里没有这个字段，是列表加载时补一次 `docker inspect` 批量取的；
+   * 取不到（老版本 docker、inspect 超时）就是空串，界面按「未知」处理，不能当成 no。
+   */
+  restart?: string
+  /** on-failure 的最大重试次数；0 表示不限。仅 restart === 'on-failure' 时有意义 */
+  restartRetries?: number
+}
+
+/** Compose 项目里某个服务在配置文件中的一份声明（一个文件一条） */
+export interface ComposeRestartEntry {
+  file: string
+  exists: boolean
+  /** 当前账号能不能写这个文件；不能写就只能改运行时，别让用户以为改成功了 */
+  writable: boolean
+  /** 这个文件里有没有该 service 块 */
+  definesService: boolean
+  /** 这个文件里声明的 restart 值（空串表示这个文件没写） */
+  restart: string
+  /** deploy.restart_policy.condition（空串表示没有） */
+  deployCondition: string
+}
+
+/** 容器 → Compose 配置来源。只在容器带 compose 标签时有意义 */
+export interface ComposeRestartOrigin {
+  compose: boolean
+  project: string
+  service: string
+  /** 项目工作目录，相对路径靠它解析 */
+  workingDir: string
+  files: string[]
+  entries: ComposeRestartEntry[]
+  /** 多文件按顺序合并后真正生效的 restart（后者覆盖前者） */
+  effectiveRestart: string
+  /** 计划写入的文件：最后一个定义了该 service 的那份（override 语义） */
+  target: string
+  writable: boolean
+  /** 需要界面提示的风险，后端已按严重程度排好，界面直接列 */
+  notes: string[]
+}
+
+/** 改重启策略的结果。yml 为 null 表示只改了运行时 */
+export interface RestartApplyResult {
+  runtime: string
+  yml: {
+    file: string
+    action: 'replaced' | 'inserted'
+    /** 改动前的备份文件名，回滚就靠它 */
+    backup: string
+    /** 顺带注释掉了 deploy.restart_policy */
+    deployCommented: boolean
+  } | null
+  /** 是否已经重建容器让新配置生效 */
+  recreated: boolean
+  notes: string[]
 }
 
 /** docker logs -f 流的一块输出（可能是半行、多行，渲染层自己按行缓冲） */
@@ -1322,6 +1378,23 @@ export interface ThShellApi {
       action: 'start' | 'stop' | 'restart' | 'pause' | 'unpause' | 'kill' | 'remove',
       force?: boolean
     ) => Promise<string>
+    /** 改重启策略；retries 只对 on-failure 有效，0 表示不限 */
+    containerRestartPolicy: (
+      sessionId: string,
+      id: string,
+      policy: 'no' | 'always' | 'unless-stopped' | 'on-failure',
+      retries?: number
+    ) => Promise<string>
+    /** 只读：这个容器从哪份 Compose 配置来的、里面写的 restart 是什么 */
+    composeOrigin: (sessionId: string, id: string) => Promise<ComposeRestartOrigin>
+    /** 改重启策略；writeConfig 同时改项目配置文件，recreate 让新配置立即生效 */
+    applyRestart: (
+      sessionId: string,
+      id: string,
+      policy: 'no' | 'always' | 'unless-stopped' | 'on-failure',
+      retries?: number,
+      opts?: { writeConfig?: boolean; recreate?: boolean }
+    ) => Promise<RestartApplyResult>
     containerLogs: (sessionId: string, id: string, tail?: number, since?: string) => Promise<string>
     /** 开一条 docker logs -f 长连接流，返回 streamId；新数据走 onLogData 事件推 */
     logsFollow: (sessionId: string, ref: string, tail: number) => Promise<string>

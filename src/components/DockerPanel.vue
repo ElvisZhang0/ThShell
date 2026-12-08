@@ -25,12 +25,23 @@ import RegistryDialog from './RegistryDialog.vue'
 import InstallDockerDialog from './InstallDockerDialog.vue'
 import ComposeExportDialog from './ComposeExportDialog.vue'
 import ComposeImportDialog from './ComposeImportDialog.vue'
+import WinControls from './WinControls.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { Tab } from '../stores/app'
 import { cleanError } from '../stores/app'
 import { usePaneBusy } from '../utils/pane-busy'
+import {
+  detectLogFormat,
+  escapeLogHtml,
+  logRowLevel,
+  tokenizeLogLine,
+  type LogCls,
+  type LogFormat
+} from '../utils/log-format'
+import { useDialogWindow } from '../utils/dialog-win'
 import type {
   ComposeAction,
+  ComposeRestartOrigin,
   DockerComposeProject,
   DockerContainer,
   DockerContainerDetail,
@@ -602,6 +613,12 @@ function openShell(c: DockerContainer) {
 
 /* ---------------- 日志 ---------------- */
 
+/** 最大化时的尺寸：留 9px 给外层窗口的边框，和主窗口贴边但不压住它的圆角 */
+const MAX_WIDTH = 'calc(100vw - 18px)'
+const MAX_TOP = '9px'
+/** 日志弹窗的窗口态（最小化 / 最大化），和文件管理器的日志窗口一套 */
+const logWin = useDialogWindow()
+
 const logVisible = ref(false)
 const logLines = ref<string[]>([])
 const logText = computed(() => logLines.value.join('\n'))
@@ -610,14 +627,6 @@ const logText = computed(() => logLines.value.join('\n'))
 const logQuery = ref('')
 const logHitIndex = ref(-1)
 let searchTimer: number | undefined
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-}
 
 /** 命中位置按「行号 + 行内偏移」记，跳下一条时直接对应到渲染出来的 mark */
 const logHits = computed(() => {
@@ -637,29 +646,64 @@ const logHits = computed(() => {
   return hits
 })
 
-/** 日志内容先转义再包 <mark>，绝不能把日志当 HTML 渲染 */
+/** 日志格式（docker / syslog / nginx / logback / jsonl / plain），和文件日志同一份判断 */
+const logFormat = computed<LogFormat>(() => detectLogFormat(logLines.value))
+
+/**
+ * 日志正文 → HTML：着色 + 搜索命中。
+ *
+ * 两件事必须在**同一趟**里做。先着色、再拿正则往字符串里插 <mark> 是不行的：
+ * 命中会横跨两个着色分段（`07/Dec/2026` 被切成 07 / Dec / 2026），
+ * 事后插标签会把 span 拆坏 —— 少了闭合标签，整页就崩在浏览器手里。
+ * 所以先算出命中的字符区间，再拿区间去切每一个分段。
+ *
+ * 原文一个字都不能改：出去的只是 span 壳，文字仍逐字符等于 logLines。
+ * 「当前这一条」写成渲染状态而不是事后改 DOM 的 class：实时日志每来一块就整段
+ * 重渲染，手工加的 class 会被冲掉（冒烟里就丢过）。命中序号跨行累计，
+ * 才和 logHits / gotoHit 的下标对齐。
+ */
 const logMarkup = computed(() => {
-  const needle = logQuery.value.trim()
-  const lower = needle.toLowerCase()
+  const needle = logQuery.value.trim().toLowerCase()
+  let hitNo = 0
   return logLines.value.map((line) => {
-    if (!lower) return escapeHtml(line)
-    const lineLower = line.toLowerCase()
-    let html = ''
-    let from = 0
-    let at = lineLower.indexOf(lower, from)
-    while (at >= 0) {
-      html += escapeHtml(line.slice(from, at))
-      html += `<mark class="log-hit">${escapeHtml(line.slice(at, at + needle.length))}</mark>`
-      from = at + needle.length
-      at = lineLower.indexOf(lower, from)
+    const lower = line.toLowerCase()
+    const ranges: Array<{ from: number; to: number; hit: number }> = []
+    if (needle) {
+      let at = lower.indexOf(needle)
+      while (at >= 0) {
+        ranges.push({ from: at, to: at + needle.length, hit: hitNo })
+        hitNo += 1
+        at = lower.indexOf(needle, at + needle.length)
+      }
     }
-    return html + escapeHtml(line.slice(from))
+
+    const wrap = (text: string, cls?: LogCls): string =>
+      cls
+        ? `<span class="lg-${cls.replace(/\s+/g, ' lg-')}">${escapeLogHtml(text)}</span>`
+        : escapeLogHtml(text)
+
+    let html = ''
+    let pos = 0
+    for (const part of tokenizeLogLine(line, logFormat.value)) {
+      const from = pos
+      const to = pos + part.text.length
+      pos = to
+      let cursor = from
+      for (const r of ranges) {
+        if (r.to <= from || r.from >= to) continue
+        const a = Math.max(r.from, from)
+        const b = Math.min(r.to, to)
+        if (a > cursor) html += wrap(part.text.slice(cursor - from, a - from), part.cls)
+        const cur = r.hit === logHitIndex.value ? ' current' : ''
+        html += `<mark class="log-hit${cur}">${escapeLogHtml(part.text.slice(a - from, b - from))}</mark>`
+        cursor = b
+      }
+      if (cursor < to) html += wrap(part.text.slice(cursor - from), part.cls)
+    }
+
+    return { html, cls: logRowLevel(line) }
   })
 })
-
-function clearHitHighlight() {
-  logEl()?.querySelectorAll('.log-hit.current').forEach((el) => el.classList.remove('current'))
-}
 
 async function gotoHit(delta: number) {
   const hits = logHits.value
@@ -670,7 +714,6 @@ async function gotoHit(delta: number) {
   const box = logEl()
   const marks = box?.querySelectorAll('.log-hit')
   if (!box || !marks?.length || !marks[next]) return
-  marks.forEach((m, i) => m.classList.toggle('current', i === next))
   const target = marks[next] as HTMLElement
   // 手动滚，不用 scrollIntoView：后者会把整个弹窗一起带跑
   const top =
@@ -682,8 +725,8 @@ async function gotoHit(delta: number) {
 }
 
 watch(logQuery, (query) => {
+  // 换关键字后原来那条"当前命中"就没意义了；上面 computed 会跟着清掉 current
   logHitIndex.value = -1
-  clearHitHighlight()
   if (searchTimer) window.clearTimeout(searchTimer)
   if (!query.trim()) return
   searchTimer = window.setTimeout(() => {
@@ -737,9 +780,22 @@ function logEl(): HTMLElement | null {
   return document.querySelector('.log-body')
 }
 
+/**
+ * 滚到底。
+ *
+ * 一次赋值不够：新到的行刚插进 DOM，这一帧的 `scrollHeight` 还没算上它们的最终高度
+ * （折行、字体度量都排在这之后），于是「点了跳到最新」还差十几像素，滚动事件又把
+ * pinned 打回 false —— 按钮立刻重新冒出来，看着像点了没反应。冒烟里偶发过。
+ * 所以写完在下一帧按滚动容器自己核对一次，没到底再补；期间用户上翻则放弃。
+ */
 function scrollLogToBottom() {
   const el = logEl()
   if (el) el.scrollTop = el.scrollHeight
+  requestAnimationFrame(() => {
+    const box = logEl()
+    if (!box || !logPinned.value) return
+    if (box.scrollHeight - box.scrollTop - box.clientHeight > 8) box.scrollTop = box.scrollHeight
+  })
 }
 
 function onLogScroll() {
@@ -999,6 +1055,8 @@ async function openLogs(c: DockerContainer) {
   logTarget.value = c
   logQuery.value = ''
   logHitIndex.value = -1
+  // 上次可能被最大化/收起了，新开一个容器从正常尺寸起步
+  logWin.reset()
   logVisible.value = true
   logPinned.value = true
   await startLogFollow(logTail.value, false)
@@ -1036,6 +1094,211 @@ watch(logLive, (live) => {
   }
 })
 
+/* ---------------- 重启策略 ---------------- */
+
+type Policy = 'no' | 'always' | 'unless-stopped' | 'on-failure'
+
+interface PolicyOption {
+  value: Policy
+  label: string
+  /** Docker 里的原值，运维对着日志/文档核对时用得上 */
+  code: string
+  hint: string
+}
+
+/**
+ * 四档的说明一律写「会发生什么」，不写 docker 是怎么保存这个值的。
+ * 顺序按「最保守 → 最激进」：从 no 排到 always，读起来是一条递进的路，
+ * 也不会让人第一眼就选中那个「手动停了还会自己起来」的档。
+ */
+const POLICY_OPTIONS: PolicyOption[] = [
+  {
+    value: 'no',
+    label: '不自动重启',
+    code: 'no',
+    hint: '容器退出或服务器重启后都保持停止，需要手动启动。默认就是这一档。'
+  },
+  {
+    value: 'on-failure',
+    label: '只在失败时重启',
+    code: 'on-failure',
+    hint: '程序异常退出（退出码不是 0）才自动拉起，正常结束不重启。可以限制次数。'
+  },
+  {
+    value: 'unless-stopped',
+    label: '总是重启，手动停的除外',
+    code: 'unless-stopped',
+    hint: '容器退出会自动拉起；手动停掉的保持停止，服务器重启也不会再拉起来。常驻服务推荐这一档。'
+  },
+  {
+    value: 'always',
+    label: '总是重启',
+    code: 'always',
+    hint: '容器退出就自动拉起。手动停掉之后，只要 Docker 服务或服务器重启，它还会再起来。'
+  }
+]
+
+const policyVisible = ref(false)
+const policyTarget = ref<{ id: string; name: string; compose: boolean } | null>(null)
+const policyValue = ref<Policy>('no')
+const policyRetries = ref(0)
+const policyBusy = ref(false)
+
+/** Compose 来源：只在弹窗打开时读一次，读不到就退回「只改运行时」那条老路 */
+const policyOrigin = ref<ComposeRestartOrigin | null>(null)
+const policyOriginLoading = ref(false)
+const policyWriteConfig = ref(false)
+const policyRecreate = ref(false)
+
+/** 列表那一格的文案：要能塞进 104px，on-failure 的次数就缩写成 on-fail:N */
+function policyText(c: DockerContainer): string {
+  const p = c.restart || ''
+  if (!p) return '—'
+  if (p === 'on-failure') return c.restartRetries ? `on-fail:${c.restartRetries}` : 'on-failure'
+  return p
+}
+
+/** 会自动起来的一律绿、受限重启黄、明确的 no 灰；没读到用空样式，不冒充 no */
+function policyTone(c: DockerContainer): string {
+  const p = c.restart || ''
+  if (p === 'always' || p === 'unless-stopped') return 'on'
+  if (p === 'on-failure') return 'warn'
+  if (!p) return 'unknown'
+  return 'off'
+}
+
+/** 气泡里的「这一档到底会怎么样」；「点击修改」在插槽里另起一行，不塞进字符串 */
+function policyDesc(c: DockerContainer): string {
+  if (!c.restart) return '没读到当前的重启策略'
+  const opt = POLICY_OPTIONS.find((o) => o.value === c.restart)
+  return opt ? opt.hint : `当前：${c.restart}`
+}
+
+/** Compose 建出来的容器：改完会被项目的启动配置覆盖回去，确认框里得先说一句 */
+function isCompose(labels?: string): boolean {
+  return String(labels || '').includes('com.docker.compose.project')
+}
+
+function openPolicy(c: {
+  id: string
+  name: string
+  restart?: string
+  restartRetries?: number
+  labels?: string
+}) {
+  if (!sessionId()) return
+  policyTarget.value = { id: c.id, name: c.name, compose: isCompose(c.labels) }
+  policyValue.value = (c.restart || 'no') as Policy
+  policyRetries.value = c.restartRetries || 0
+  policyOrigin.value = null
+  policyOriginLoading.value = isCompose(c.labels)
+  policyWriteConfig.value = false
+  policyRecreate.value = false
+  policyVisible.value = true
+  if (isCompose(c.labels)) void loadPolicyOrigin(c.id)
+}
+
+/**
+ * Compose 来源是只读的，慢一点没关系；但弹窗不能等它 —— 先让用户看到策略选项，
+ * 来源回来再补在下面。读失败只是不显示文件信息，不影响「只改运行时」这条路径。
+ */
+async function loadPolicyOrigin(id: string) {
+  const sid = sessionId()
+  if (!sid) return
+  policyOriginLoading.value = true
+  try {
+    const origin = await window.api.docker.composeOrigin(sid, id)
+    // 弹窗已经关掉或换了容器就别再写回状态
+    if (policyTarget.value?.id !== id) return
+    policyOrigin.value = origin
+    // 能写配置的容器，默认勾上：用户点进来就是为了让它长期生效
+    if (origin.compose && origin.writable) policyWriteConfig.value = true
+  } catch {
+    policyOrigin.value = null
+  } finally {
+    if (policyTarget.value?.id === id) policyOriginLoading.value = false
+  }
+}
+
+/** 详情里点「修改」：字段从 inspect 取，和列表那条路径对齐 */
+function openPolicyFromDetail() {
+  const c = inspect.value
+  if (!c?.Id) return
+  openPolicy({
+    id: c.Id,
+    name: String(c.Name || '').replace(/^\//, '') || detailName.value,
+    restart: c.HostConfig?.RestartPolicy?.Name,
+    restartRetries: Number(c.HostConfig?.RestartPolicy?.MaximumRetryCount) || 0,
+    labels: Object.keys(c.Config?.Labels ?? {})
+      .map((k) => `${k}=${c.Config.Labels[k]}`)
+      .join(',')
+  })
+}
+
+async function refreshDetail() {
+  const sid = sessionId()
+  const id = inspect.value?.Id
+  if (!sid || !id) return
+  try {
+    detail.value = await window.api.docker.containerDetail(sid, id)
+  } catch {
+    // 详情刷新失败不影响保存结果：策略已经写进去了，重开一次详情就能看到
+  }
+}
+
+async function savePolicy() {
+  const sid = sessionId()
+  const t = policyTarget.value
+  if (!sid || !t || policyBusy.value) return
+
+  // 只有「能改配置文件」时才允许这两条；不写配置就没有重建的意义
+  const writeConfig = !!policyOrigin.value?.compose && !!policyOrigin.value?.writable && policyWriteConfig.value
+  const recreate = writeConfig && policyRecreate.value
+
+  if (recreate) {
+    try {
+      await ElMessageBox.confirm(
+        `会按项目配置重新创建这个容器，服务会中断几秒（卷里的数据不动，容器内临时改过的文件会丢）。\n继续吗？`,
+        `重建 ${policyOrigin.value?.service || t.name}`,
+        { type: 'warning', confirmButtonText: '重建并生效', cancelButtonText: '只保存', distinguishCancelAndClose: true }
+      )
+    } catch (err) {
+      // 「只保存」继续往下走，右上角关闭 / Esc 才是放弃
+      if (err !== 'cancel') return
+      policyRecreate.value = false
+    }
+  }
+
+  policyBusy.value = true
+  try {
+    const res = await window.api.docker.applyRestart(sid, t.id, policyValue.value, policyRetries.value, {
+      writeConfig,
+      recreate
+    })
+    const bits = ['重启策略已保存']
+    if (res.yml) bits.push(`配置文件已更新（${res.yml.file}）`)
+    if (res.recreated) bits.push('容器已重建，新配置已生效')
+    else if (res.yml) bits.push('当前容器已按新策略运行，下次重建时按配置文件')
+    else if (t.compose) bits.push('下次从项目里启动时会按配置文件改回去')
+    ElMessage.success(bits.join('，'))
+    policyVisible.value = false
+    if (res.yml?.backup) {
+      ElMessageBox.alert(
+        `改动前的内容已备份为 ${res.yml.backup}，需要还原时把它复制回去即可。`,
+        '配置文件备份',
+        { confirmButtonText: '知道了' }
+      ).catch(() => undefined)
+    }
+    await loadSub('containers', true)
+    // 详情窗口开着（且是同一个容器）就一起刷新，否则关掉再开才看到新值
+    if (detailVisible.value) await refreshDetail()
+  } catch (err) {
+    ElMessage.error(cleanError(err))
+  } finally {
+    policyBusy.value = false
+  }
+}
+
 /* ---------------- 详情 ---------------- */
 
 const detailVisible = ref(false)
@@ -1062,7 +1325,9 @@ async function openDetail(c: DockerContainer) {
 /** inspect 是 unknown，这里按 docker inspect 的公开结构取字段，取不到就空 */
 const inspect = computed<Record<string, any>>(() => (detail.value?.inspect as any) ?? {})
 
-const inspectRows = computed(() => {
+const inspectRows = computed<
+  Array<{ k: string; v: string; block?: boolean; edit?: boolean }>
+>(() => {
   const c = inspect.value
   if (!c || !c.Id) return []
   const cfg = c.Config ?? {}
@@ -1079,7 +1344,13 @@ const inspectRows = computed(() => {
   const ports = Object.keys(c.NetworkSettings?.Ports ?? {}).map((p) => p)
   const cmd = Array.isArray(cfg.Cmd) ? cfg.Cmd.join(' ') : ''
   const entry = Array.isArray(cfg.Entrypoint) ? cfg.Entrypoint.join(' ') : cfg.Entrypoint || ''
-  const restart = host.RestartPolicy?.Name || 'no'
+  const restartPolicy = host.RestartPolicy?.Name || 'no'
+  const restartMax = Number(host.RestartPolicy?.MaximumRetryCount) || 0
+  // on-failure 的次数必须一起显示：只写 on-failure 看不出「无限重试」还是「试 3 次就放弃」
+  const restartText =
+    restartPolicy === 'on-failure' && restartMax > 0
+      ? `on-failure（最多 ${restartMax} 次）`
+      : restartPolicy
   const env = (cfg.Env ?? []) as string[]
   return [
     { k: '容器 ID', v: c.Id },
@@ -1088,7 +1359,7 @@ const inspectRows = computed(() => {
     { k: '状态', v: `${state.Status || ''}${state.ExitCode ? `（退出码 ${state.ExitCode}）` : ''}` },
     { k: '创建时间', v: c.Created || '' },
     { k: '启动时间', v: state.StartedAt || '' },
-    { k: '重启策略', v: restart },
+    { k: '重启策略', v: restartText, edit: true },
     { k: '工作目录', v: cfg.WorkingDir || '—' },
     { k: '网络', v: netList.join('；') || '—' },
     { k: '端口', v: ports.join('；') || '—' },
@@ -1553,10 +1824,11 @@ function reload() {
           <span class="c-state">状态</span>
           <span class="c-ports">端口</span>
           <span class="c-age">创建</span>
+          <span class="c-pol">重启</span>
           <span class="c-act">操作</span>
         </div>
         <div v-if="!filteredContainers.length" class="empty">没有容器</div>
-        <div v-for="c in filteredContainers" :key="c.id" class="row">
+        <div v-for="c in filteredContainers" :key="c.id" class="row" :data-compose="isCompose(c.labels) ? '1' : ''">
           <span class="c-name">
             <el-icon class="row-ic" :class="stateClass(c.state)"><Box /></el-icon>
             <span class="nm truncate" :title="c.name">{{ c.name }}</span>
@@ -1569,6 +1841,21 @@ function reload() {
           </span>
           <span class="c-ports mono truncate" :title="c.ports">{{ shortPorts(c.ports) }}</span>
           <span class="c-age">{{ c.runningFor || c.created }}</span>
+          <!-- 重启策略本身就是一个入口：看一眼「这台会不会自己起来」，点一下就能改 -->
+          <el-tooltip placement="top" :show-after="400" popper-class="pol-tip">
+            <template #content>
+              <div class="pt-desc">{{ policyDesc(c) }}</div>
+              <div class="pt-note">点击修改</div>
+            </template>
+            <button
+              class="c-pol"
+              :class="policyTone(c)"
+              data-op="policy"
+              @click="openPolicy(c)"
+            >
+              {{ policyText(c) }}
+            </button>
+          </el-tooltip>
           <span class="c-act">
             <!-- 运行控制：▶ / ■ 这一对是 Docker 世界的通用语汇 -->
             <el-tooltip
@@ -1938,14 +2225,45 @@ function reload() {
       </template>
     </div>
 
-    <!-- 日志 -->
+    <!--
+      日志：标题栏和文件管理器的日志窗口是同一套（徽标 + 名称 + 标签 + 三颗窗口按钮）。
+      同一个应用里两个「看日志」的地方，窗口不该有两种样子 —— 尤其最小化/最大化，
+      没有它就只能先关掉再重开，日志流也跟着断了。
+    -->
     <el-dialog
       v-model="logVisible"
-      :title="`容器日志 · ${logTarget?.name ?? ''}`"
-      width="72%"
-      class="log-dialog"
+      :width="logWin.mode === 'max' ? MAX_WIDTH : 'min(1180px, 92vw)'"
+      :top="logWin.mode === 'max' ? MAX_TOP : '5vh'"
+      :close-on-click-modal="false"
+      :show-close="false"
+      :class="['log-dialog', 'dk-log', logWin.mode]"
       @closed="onLogClosed"
     >
+      <template #header>
+        <div
+          class="log-head"
+          :class="{ min: logWin.mode === 'min' }"
+          @click="logWin.mode === 'min' && logWin.restore()"
+          @dblclick="logWin.mode !== 'min' && logWin.toggleMax()"
+        >
+          <span class="log-badge">容器</span>
+          <!-- 收起成小条后只剩名字分不清是「日志」还是别的窗口，留个盒子图形 -->
+          <el-icon v-if="logWin.mode === 'min'" class="min-ico"><Box /></el-icon>
+          <span class="log-name mono truncate" :title="logTarget?.name ?? ''">
+            {{ logTarget?.name || '容器日志' }}
+          </span>
+          <span class="log-tag">日志</span>
+          <WinControls
+            :maximized="logWin.mode === 'max'"
+            :minned="logWin.mode === 'min'"
+            @minimize="logWin.minimize()"
+            @restore="logWin.restore()"
+            @toggle-max="logWin.toggleMax()"
+            @close="logVisible = false"
+          />
+        </div>
+      </template>
+
       <div class="log-tools">
         <el-radio-group v-model="logTail" size="small" @change="reloadLogs">
           <el-radio-button :value="100">100 行</el-radio-button>
@@ -1991,10 +2309,25 @@ function reload() {
         </el-tooltip>
       </div>
       <div class="log-wrap">
-        <pre v-if="!logQuery.trim()" class="log-body mono" @scroll="onLogScroll">{{ logText || '（没有输出）' }}</pre>
-        <pre v-else class="log-body mono" @scroll="onLogScroll"><template v-if="!logMarkup.length">（没有输出）</template><template v-for="(line, i) in logMarkup" :key="i"><span v-html="line"></span>{{ i < logMarkup.length - 1 ? '\n' : '' }}</template></pre>
+        <pre v-if="!logMarkup.length" class="log-body mono">（没有输出）</pre>
+        <!-- 每一行是一个块级 span（.lg-row）：整行底色要铺满宽度，纯文本做不到。
+             行之间不再用 \n 分隔 —— 块级元素自己就换行，多写的 \n 会变成空行 -->
+        <pre v-else class="log-body mono" @scroll="onLogScroll"><span
+          v-for="(line, i) in logMarkup"
+          :key="i"
+          class="lg-row"
+          :class="line.cls"
+          v-html="line.html"
+        /></pre>
         <button v-if="!logPinned" class="log-jump" @click="jumpToBottom">↓ 跳到最新</button>
       </div>
+
+      <template #footer>
+        <div class="log-foot">
+          <span class="log-foot-meta mono">日志只读 · 可拖选复制 · Ctrl+A 全选 · Ctrl+F 查找</span>
+          <el-button @click="logVisible = false">关闭</el-button>
+        </div>
+      </template>
     </el-dialog>
 
     <!-- 详情 -->
@@ -2011,13 +2344,119 @@ function reload() {
         <div class="detail-list">
           <div v-for="row in inspectRows" :key="row.k" class="kv" :class="{ block: row.block }">
             <span class="k">{{ row.k }}</span>
-            <span class="v mono">{{ row.v }}</span>
+            <!-- 可改的行做成按钮：光把值写上去没人知道能点，虚线底边是「这里有动作」的常驻提示 -->
+            <button v-if="row.edit" class="v mono v-edit" @click="openPolicyFromDetail">
+              {{ row.v }}
+              <span class="v-edit-tag">修改</span>
+            </button>
+            <span v-else class="v mono">{{ row.v }}</span>
           </div>
         </div>
         <details class="raw">
           <summary>原始 inspect JSON</summary>
           <pre class="mono">{{ detail.raw }}</pre>
         </details>
+      </template>
+    </el-dialog>
+
+    <!-- 重启策略 -->
+    <el-dialog
+      v-model="policyVisible"
+      :title="`重启策略 · ${policyTarget?.name ?? ''}`"
+      width="min(600px, 92vw)"
+      class="pol-dialog"
+    >
+      <div class="pol-list">
+        <label
+          v-for="opt in POLICY_OPTIONS"
+          :key="opt.value"
+          class="pol-opt"
+          :class="{ on: policyValue === opt.value }"
+        >
+          <input v-model="policyValue" type="radio" :value="opt.value" />
+          <span class="pol-body">
+            <span class="pol-title">
+              {{ opt.label }}
+              <code class="mono">{{ opt.code }}</code>
+            </span>
+            <span class="pol-hint">{{ opt.hint }}</span>
+          </span>
+        </label>
+      </div>
+
+      <div v-if="policyValue === 'on-failure'" class="pol-retry">
+        <span>最多重试</span>
+        <el-input-number v-model="policyRetries" :min="0" :max="100" size="small" controls-position="right" />
+        <span class="muted">次，0 表示不限次数</span>
+      </div>
+
+      <!-- Compose 来源：光说「会被覆盖」没用，得指出是哪份文件、里面写的是什么 -->
+      <div v-if="policyTarget?.compose" class="pol-origin">
+        <div class="po-head">
+          <span class="po-tag">Compose</span>
+          <span class="po-name mono">
+            {{ policyOrigin?.project || policyTarget?.name }}
+            <template v-if="policyOrigin?.service"> / {{ policyOrigin.service }}</template>
+          </span>
+          <span v-if="policyOriginLoading" class="po-loading">读取配置文件…</span>
+        </div>
+
+        <template v-if="policyOrigin">
+          <div v-if="policyOrigin.entries.length" class="po-files">
+            <div
+              v-for="e in policyOrigin.entries"
+              :key="e.file"
+              class="po-file"
+              :class="{ target: e.file === policyOrigin.target }"
+            >
+              <div class="po-path mono">{{ e.file }}</div>
+              <div class="po-meta">
+                <template v-if="!e.exists">
+                  <span class="po-bad">这台机器上找不到该文件</span>
+                </template>
+                <template v-else>
+                  <span v-if="!e.definesService" class="po-dim">未定义该服务</span>
+                  <!-- 文件里写的是什么就照原样显示：运维要拿它对着文件核对，翻译反而失真 -->
+                  <span v-else class="po-val">
+                    restart: <code>{{ e.restart || '没写' }}</code>
+                  </span>
+                  <span v-if="e.deployCondition" class="po-bad">deploy: {{ e.deployCondition }}</span>
+                  <span v-if="!e.writable" class="po-bad">只读</span>
+                  <span v-if="e.file === policyOrigin.target" class="po-dot">改动落在这里</span>
+                </template>
+              </div>
+            </div>
+          </div>
+
+          <p v-for="n in policyOrigin.notes" :key="n" class="po-note">{{ n }}</p>
+
+          <!-- 没有可写的落点时只留说明：开关点不动比藏起来更让人困惑 -->
+          <template v-if="policyOrigin.target">
+            <label class="po-switch" :class="{ off: !policyOrigin.writable }">
+              <el-switch v-model="policyWriteConfig" :disabled="!policyOrigin.writable" size="small" />
+              <span class="po-switch-text">同时写入配置文件</span>
+              <span class="po-switch-hint">写入后下次启动也按新值</span>
+            </label>
+            <label class="po-switch" :class="{ off: !policyWriteConfig || !policyOrigin.writable }">
+              <el-switch
+                v-model="policyRecreate"
+                :disabled="!policyWriteConfig || !policyOrigin.writable"
+                size="small"
+              />
+              <span class="po-switch-text">立即重建容器</span>
+              <span class="po-switch-hint">不重建就还是旧配置在跑</span>
+            </label>
+          </template>
+        </template>
+
+        <p v-else-if="!policyOriginLoading" class="pol-warn">
+          这个容器属于一个 Compose 项目，但这次没读到它的配置文件。下次从项目里启动时会按配置改回去。
+        </p>
+      </div>
+
+      <template #footer>
+        <el-button @click="policyVisible = false">取消</el-button>
+        <el-button type="primary" :loading="policyBusy" @click="savePolicy">保存</el-button>
       </template>
     </el-dialog>
 
@@ -2383,6 +2822,7 @@ function reload() {
     minmax(0, 0.62fr) /* 状态 */
     minmax(0, 0.85fr) /* 端口 */
     minmax(0, 0.62fr) /* 创建 */
+    104px /* 重启策略：正好放下 unless-stopped */
     216px; /* 操作：7 颗 26px 按钮 + 2 条分隔线，实测正好占满 */
 }
 
@@ -2549,6 +2989,64 @@ function reload() {
   align-items: center;
   gap: 2px;
   justify-content: flex-end;
+}
+
+/* 重启策略那一格：沿用它自己的一颗小胶囊，不复用 .pill ——
+   状态列的 .pill 是给「运行中/已退出」的，混进来以后任何按 .pill 取状态的地方
+   都会把策略一起读走（冒烟里已经踩到一次）。 */
+.row .c-pol {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-1) 8%, transparent);
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.12s, filter 0.12s;
+}
+
+.row .c-pol:hover {
+  border-color: var(--accent);
+}
+
+/* 会自动起来的一律绿：这一列最需要一眼扫到的就是「它会不会自己活过来」 */
+.row .c-pol.on {
+  border-color: color-mix(in srgb, var(--success, #34d399) 30%, transparent);
+  background: color-mix(in srgb, var(--success, #34d399) 14%, transparent);
+  color: var(--success, #34d399);
+}
+
+.row .c-pol.warn {
+  border-color: rgba(251, 191, 36, 0.3);
+  background: rgba(251, 191, 36, 0.12);
+  color: #fbbf24;
+}
+
+/* 没读到策略：不冒充 no，走虚线灰边 */
+.row .c-pol.unknown {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--text-3) 35%, transparent);
+  background: transparent;
+  color: var(--text-3);
+}
+
+/* 浅色下 #fbbf24 / #34d399 在白底上对比度不够，各自压深一档 */
+html[data-theme='light'] .row .c-pol.on {
+  color: var(--success);
+}
+
+html[data-theme='light'] .row .c-pol.warn {
+  color: #a16207;
+  background: rgba(202, 138, 4, 0.1);
+  border-color: rgba(202, 138, 4, 0.3);
 }
 
 .op {
@@ -2731,6 +3229,266 @@ function reload() {
   min-width: 0;
   color: var(--text-1);
   word-break: break-word;
+}
+
+/* 可改的那一行：虚线底边是常驻的「这里能点」提示，hover 再把「修改」两个字露出来。
+   只靠 hover 才描边的话，用户永远不会去点它。 */
+.kv .v-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: none;
+  border-bottom: 1px dashed color-mix(in srgb, var(--text-3) 55%, transparent);
+  background: none;
+  font: inherit;
+  color: var(--text-1);
+  text-align: left;
+  cursor: pointer;
+}
+
+.kv .v-edit:hover {
+  border-bottom-color: var(--accent);
+}
+
+.v-edit-tag {
+  font-family: var(--sans, inherit);
+  font-size: 10px;
+  color: var(--accent);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.kv .v-edit:hover .v-edit-tag {
+  opacity: 1;
+}
+
+/* ---------- 重启策略弹窗 ---------- */
+
+.pol-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pol-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.pol-opt:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+}
+
+.pol-opt.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pol-opt input {
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.pol-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pol-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+/* Docker 里的原值放在标题旁：运维对着文档核对时要用，但不能比中文标题还抢眼 */
+.pol-title code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-3);
+  background: color-mix(in srgb, var(--text-1) 8%, transparent);
+}
+
+.pol-hint {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+
+.pol-retry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* Compose 来源卡：路径要能一眼认出来，所以允许换行，不做省略号 */
+.pol-origin {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text-1) 3%, transparent);
+}
+
+.po-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.po-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.po-name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--text-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.po-loading {
+  margin-left: auto;
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.po-files {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.po-file {
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--bg-base) 60%, transparent);
+}
+
+.po-file.target {
+  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
+.po-path {
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.po-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.po-val code {
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  color: var(--text-2);
+  background: color-mix(in srgb, var(--text-1) 8%, transparent);
+}
+
+/* 只读 / deploy 冲突这类「必须看见」的信息借警告色，但不再铺整块底色 */
+.po-bad {
+  color: #fbbf24;
+}
+
+html[data-theme='light'] .po-bad {
+  color: #a16207;
+}
+
+.po-dim {
+  color: var(--text-3);
+  opacity: 0.85;
+}
+
+.po-dot {
+  color: var(--accent);
+}
+
+.po-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--text-3);
+}
+
+.po-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.po-switch.off {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.po-switch-text {
+  color: var(--text-2);
+}
+
+.po-switch-hint {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.pol-warn {
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(251, 191, 36, 0.28);
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.1);
+}
+
+/* 浅色下 #fbbf24 在白底上基本看不见，压深一档 */
+html[data-theme='light'] .pol-warn {
+  color: #a16207;
+  background: rgba(202, 138, 4, 0.08);
+  border-color: rgba(202, 138, 4, 0.3);
 }
 
 .kv-act {
@@ -2978,6 +3736,85 @@ function reload() {
 }
 
 /* 日志 / 详情 */
+
+/* ---------- 日志弹窗标题栏（和文件管理器的日志窗口同一套观感） ---------- */
+.log-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 「容器」徽标：和文件管理器的「本地 / 远程」徽标同款，说明这条日志从哪来 */
+.log-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 16px;
+  color: var(--text-3);
+  border: 1px solid var(--border);
+  background: var(--bg-panel-2);
+}
+
+.log-name {
+  font-size: 13px;
+  color: var(--text-1);
+  min-width: 0;
+}
+
+.log-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 16px;
+  color: var(--text-3);
+  border: 1px solid var(--border);
+  background: var(--bg-base);
+}
+
+/* 收起态：整条标题栏就是右下角的小条，点一下展开 */
+.log-head.min {
+  padding: 5px 10px;
+  cursor: pointer;
+}
+
+.log-head.min:hover {
+  background: var(--bg-hover);
+}
+
+.log-head.min .log-name {
+  flex: 1;
+  font-size: 12px;
+}
+
+.log-head.min .min-ico {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* 小条只有 320px 宽：徽标和标签先让位，留名字和窗口按钮 */
+.log-head.min .log-badge,
+.log-head.min .log-tag {
+  display: none;
+}
+
+/* 底栏：左边是只读说明，右边是关闭键 —— 和文件日志的底栏一致 */
+.log-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.log-foot-meta {
+  flex: 1;
+  text-align: left;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
 .log-tools {
   display: flex;
   align-items: center;
@@ -3064,6 +3901,12 @@ function reload() {
 
 .log-wrap {
   position: relative;
+  /* 深色底放在外层容器上，不放在会被 flex 拉伸的 <pre> 上：
+     最大化时 pre 是 flex 项，某些合成路径下它自己的 background 会漏画，
+     露出一片白底（截图里踩到过）。底色跟着容器走就不存在这个问题。 */
+  border-radius: 8px;
+  background: #0b0f15;
+  overflow: hidden;
 }
 
 .log-body {
@@ -3071,8 +3914,7 @@ function reload() {
   height: 52vh;
   overflow: auto;
   padding: 12px;
-  border-radius: 8px;
-  background: #0b0f15;
+  background: transparent;
   color: #d5e2f0;
   font-size: 12px;
   line-height: 1.55;
@@ -3231,5 +4073,21 @@ function reload() {
 .reclaim-tip .rt-list b {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+/* 重启策略那一格：说明 + 点击提示分两段，别塞进原生 title 的 \n 里 */
+.pol-tip.el-popper {
+  max-width: 300px;
+  line-height: 1.6;
+}
+
+.pol-tip .pt-desc {
+  font-size: 12px;
+}
+
+.pol-tip .pt-note {
+  margin-top: 5px;
+  font-size: 11px;
+  opacity: 0.72;
 }
 </style>

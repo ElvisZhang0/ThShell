@@ -16,6 +16,7 @@ import zlib from 'node:zlib'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import { ConfigStore } from './modules/config-store'
+import { readComposeServiceState, writeComposeRestart } from './modules/compose-restart'
 import { shWrap, SshManager, withPassword } from './modules/ssh-manager'
 import { LocalShellManager } from './modules/local-shell'
 import { clearMetricsState, collectMetrics } from './modules/metrics'
@@ -31,6 +32,8 @@ import {
 import { collectSystemInfo, parseFirewall } from './modules/sysinfo'
 import { applyNetConfig, listUnmountedDisks, mountDisk, readNetConfig } from './modules/syscfg'
 import {
+  dockerApplyRestart,
+  dockerComposeOrigin,
   dockerCompose,
   dockerComposeAction,
   dockerComposeServices,
@@ -45,6 +48,8 @@ import {
   dockerNetworks,
   dockerOverview,
   dockerPrune,
+  dockerUpdateRestart,
+  readComposeFiles,
   dockerPullImage,
   dockerRemoveImage,
   dockerRemoveNetwork,
@@ -1517,7 +1522,10 @@ function createWindow(): void {
           cmpActCmds.push(cmd)
           return {
             code: 0,
-            stdout: '{"ID":"abc","Names":"landrevive-web-1","State":"running"}\n',
+            // 真实命令是两段（列表 + 策略），桩也得这么给，否则解析器拿不到 @@PS@@ 段
+            stdout:
+              '@@PS@@\n{"ID":"abc","Names":"landrevive-web-1","State":"running"}\n' +
+              '@@POL@@\nabc|always|0\n',
             stderr: ''
           }
         }
@@ -1526,6 +1534,7 @@ function createWindow(): void {
           `[smoke] ${
             svcList.length === 1 &&
             svcList[0].name === 'landrevive-web-1' &&
+            svcList[0].restart === 'always' &&
             cmpActCmds[0].includes("--filter 'label=com.docker.compose.project=landrevive'")
               ? 'PASS'
               : 'FAIL'
@@ -2088,6 +2097,86 @@ function createWindow(): void {
           } compose CLI 兼容 v2 插件与 v1 独立二进制 ${JSON.stringify({ cliV2, cliV1, cliNone })}`
         )
 
+        /* ---- 重启策略写回 compose 文件：行级改写，别把文件写坏 ----
+           这段是纯逻辑，不连服务器。真实文件改写只在用户点保存时发生，
+           所以这里穷举四种落点：替换已有值、块末新增、deploy 冲突注释、service 不存在。 */
+        const cmpYml = [
+          '# 生产编排',
+          'services:',
+          '  web:',
+          '    image: nginx:1.27',
+          '    ports:',
+          '      - "8080:80"',
+          '    restart: unless-stopped   # 别动',
+          '  api:',
+          '    image: api:1.0',
+          '    environment:',
+          '      MODE: prod',
+          '  worker:',
+          '    image: worker:1.0',
+          '    deploy:',
+          '      restart_policy:',
+          '        condition: on-failure',
+          '        max_attempts: 3',
+          'volumes:',
+          '  data:',
+          ''
+        ].join('\n')
+
+        const ymlRep = writeComposeRestart(cmpYml, 'web', 'always')
+        const ymlRepLine = ymlRep.text.split('\n')[6]
+        console.log(
+          `[smoke] ${
+            ymlRep.action === 'replaced' &&
+            ymlRepLine === '    restart: always  # 别动' &&
+            ymlRep.text.split('\n').length === cmpYml.split('\n').length
+              ? 'PASS'
+              : 'FAIL'
+          } 已有 restart 原地换值、缩进与行尾注释不丢：${JSON.stringify(ymlRepLine)}`
+        )
+
+        const ymlIns = writeComposeRestart(cmpYml, 'api', 'on-failure:5')
+        const ymlInsLines = ymlIns.text.split('\n')
+        const insAt = ymlInsLines.indexOf('    restart: on-failure:5')
+        console.log(
+          `[smoke] ${
+            ymlIns.action === 'inserted' &&
+            insAt > 0 &&
+            ymlInsLines[insAt - 1] === '      MODE: prod' &&
+            readComposeServiceState(ymlIns.text, 'api').restart === 'on-failure:5'
+              ? 'PASS'
+              : 'FAIL'
+          } 没有 restart 就插在块末、缩进跟随兄弟键 ${JSON.stringify(ymlInsLines.slice(insAt - 2, insAt + 2))}`
+        )
+
+        // `restart: no` 裸写会被 YAML 1.1 当布尔 false，compose 校验直接报错
+        const ymlNo = writeComposeRestart(cmpYml, 'api', 'no')
+        console.log(
+          `[smoke] ${ymlNo.text.includes('restart: "no"') ? 'PASS' : 'FAIL'} no 写成带引号的字符串，不会变布尔`
+        )
+
+        const ymlDep = writeComposeRestart(cmpYml, 'worker', 'always')
+        console.log(
+          `[smoke] ${
+            ymlDep.deployCommented &&
+            ymlDep.text.includes('        # condition: on-failure') &&
+            ymlDep.text.includes('      # restart_policy:') &&
+            readComposeServiceState(ymlDep.text, 'worker').restart === 'always'
+              ? 'PASS'
+              : 'FAIL'
+          } deploy.restart_policy 同时存在时注释掉，只留 restart`
+        )
+
+        let ymlMiss = ''
+        try {
+          writeComposeRestart(cmpYml, 'nope', 'always')
+        } catch (err) {
+          ymlMiss = err instanceof Error ? err.message : String(err)
+        }
+        console.log(
+          `[smoke] ${ymlMiss.includes('nope') ? 'PASS' : 'FAIL'} 配置里没有这个服务就拒绝改写 ${ymlMiss.slice(0, 40)}`
+        )
+
         } // ── /compose
 
 
@@ -2389,6 +2478,228 @@ function createWindow(): void {
         console.log(
           `[smoke] ${hasStop && !hasStart ? 'PASS' : 'FAIL'} 运行中容器的首颗是「停止」不是「启动」`
         )
+        /* ---------- 重启策略 ----------
+           列表那一列要读到真值（不是全「—」），点开弹窗四档齐全、当前档已选中。
+           真发 `docker update` 会改测试机的容器配置，所以只验到「弹窗 + 取消」——
+           和 services 组那个开机自启开关同一条原则。 */
+        const polCol = (await js(`(() => {
+          const rows = [...document.querySelectorAll('.dk .row')]
+          const cells = rows.map((r) => (r.querySelector('.c-pol')?.textContent || '').trim())
+          return {
+            count: cells.length,
+            cells: cells.slice(0, 12),
+            unknown: cells.filter((t) => t === '—' || !t).length,
+            btn: rows.every((r) => r.querySelector('.c-pol')?.tagName === 'BUTTON'),
+            // 可点元素一律用 el-tooltip，别退回原生 title（白底气泡、1s 延迟、不跟主题）
+            nativeTitle: rows.filter((r) => r.querySelector('.c-pol')?.hasAttribute('title')).length
+          }
+        })()`)) as {
+          count: number
+          cells: string[]
+          unknown: number
+          btn: boolean
+          nativeTitle: number
+        }
+        const known = polCol.cells.filter((t) =>
+          /^(no|always|unless-stopped|on-failure|on-fail:\d+)$/.test(t)
+        )
+        console.log(
+          `[smoke] ${
+            polCol.count > 0 &&
+            polCol.unknown === 0 &&
+            polCol.btn &&
+            polCol.nativeTitle === 0 &&
+            known.length === polCol.cells.length
+              ? 'PASS'
+              : 'FAIL'
+          } 重启策略列每行都读到真值、按钮没有原生 title ${JSON.stringify(polCol)}`
+        )
+
+        /** el-dialog 关掉是 v-show，DOM 还在 —— 判断"开着"要看它外层遮罩的 display */
+        const policyOpen = async (): Promise<boolean> =>
+          (await js(`(() => {
+            const box = document.querySelector('.pol-dialog')
+            const ov = box?.closest('.el-overlay')
+            return !!ov && getComputedStyle(ov).display !== 'none'
+          })()`)) as boolean
+
+        await js(`document.querySelector('.dk .row .c-pol')?.click()`)
+        await wait(500)
+        const polUI = (await js(`(() => {
+          const box = document.querySelector('.pol-dialog')
+          if (!box) return null
+          const opts = [...box.querySelectorAll('.pol-opt')]
+          return {
+            title: (box.querySelector('.el-dialog__title')?.textContent || '').trim(),
+            opts: opts.length,
+            codes: opts.map((o) => (o.querySelector('code')?.textContent || '').trim()),
+            checked: opts.filter((o) => o.classList.contains('on')).length,
+            cancel: [...box.querySelectorAll('.el-button')].some((b) => b.textContent.includes('取消'))
+          }
+        })()`)) as { title: string; opts: number; codes: string[]; checked: number; cancel: boolean } | null
+        // 四档的名字和顺序一起钉住：以后删档位或调顺序，这条会直接红
+        console.log(
+          `[smoke] ${
+            polUI &&
+            polUI.opts === 4 &&
+            polUI.codes.join(',') === 'no,on-failure,unless-stopped,always' &&
+            polUI.checked === 1 &&
+            polUI.cancel
+              ? 'PASS'
+              : 'FAIL'
+          } 重启策略弹窗四档齐全、当前档已选中 ${JSON.stringify(polUI)}`
+        )
+        await shot('thshell-docker-policy.png')
+
+        // 取消：弹窗收起，第一行的显示值不变（说明没有偷偷发命令）
+        const beforeCell = (await js(
+          `(document.querySelector('.dk .row .c-pol')?.textContent || '').trim()`
+        )) as string
+        await js(`(() => {
+          const box = document.querySelector('.pol-dialog')
+          ;[...(box?.querySelectorAll('.el-button') || [])].find((b) => b.textContent.includes('取消'))?.click()
+        })()`)
+        await wait(600)
+        const afterCell = (await js(
+          `(document.querySelector('.dk .row .c-pol')?.textContent || '').trim()`
+        )) as string
+        const closed = !(await policyOpen())
+        console.log(
+          `[smoke] ${closed && afterCell === beforeCell ? 'PASS' : 'FAIL'} 取消后弹窗收起、策略值不变（${beforeCell} → ${afterCell}）`
+        )
+
+        /* 浅色主题下这一列最容易糊：绿 / 黄系在白底上对比度掉得厉害。
+           主题由断言自己切（用户配置可能是任一种），拍一张留档，最后还原。 */
+        const theme0 = (await js(`document.documentElement.dataset.theme || 'dark'`)) as string
+        await js(`document.documentElement.dataset.theme = 'light'`)
+        await wait(600)
+        await shot('thshell-docker-policy-light.png')
+        await js(`document.documentElement.dataset.theme = ${JSON.stringify(theme0)}`)
+        await wait(400)
+
+        // 详情里的「重启策略」也得是能点的按钮，点开是同一个弹窗
+        await js(`document.querySelector('.dk .row [data-op="detail"]')?.click()`)
+        await wait(2000)
+        const detRow = (await js(`(() => {
+          const box = document.querySelector('.detail-dialog')
+          const row = [...(box?.querySelectorAll('.kv') || [])].find((r) =>
+            (r.querySelector('.k')?.textContent || '').includes('重启策略')
+          )
+          return { has: !!row, tag: row?.querySelector('.v')?.tagName || '' }
+        })()`)) as { has: boolean; tag: string }
+        console.log(
+          `[smoke] ${detRow.has && detRow.tag === 'BUTTON' ? 'PASS' : 'FAIL'} 详情里的重启策略可点开修改 ${JSON.stringify(detRow)}`
+        )
+        await js(`document.querySelector('.detail-dialog .kv .v-edit')?.click()`)
+        await wait(500)
+        console.log(
+          `[smoke] ${(await policyOpen()) ? 'PASS' : 'FAIL'} 从详情点「修改」开的是同一个策略弹窗`
+        )
+        // 先关掉，下面要动列表里的 compose 容器
+        await js(`(() => {
+          ;[...(document.querySelectorAll('.pol-dialog .el-button') || [])].find((b) =>
+            b.textContent.includes('取消')
+          )?.click()
+          document.querySelector('.detail-dialog .el-dialog__headerbtn')?.click()
+        })()`)
+        await wait(700)
+
+        /* ---------- Compose 来源 ----------
+           「改完会被覆盖」这句话得落到具体文件：弹窗里要列出项目配置文件、
+           里面现在写的值，以及「同时写入配置文件」两个开关。
+           只读断言 —— 不点保存，不碰测试机上的 yml。 */
+        const cmpRowInfo = (await js(`(() => {
+          const row = document.querySelector('.dk .row[data-compose="1"]')
+          if (!row) return { has: false }
+          row.querySelector('.c-pol')?.click()
+          return { has: true }
+        })()`)) as { has: boolean }
+        if (cmpRowInfo.has) {
+          // 读配置文件要一次 ssh 往返，比弹窗本身慢
+          await wait(2600)
+          const poUI = (await js(`(() => {
+            const box = document.querySelector('.pol-dialog')
+            if (!box) return null
+            const paths = [...box.querySelectorAll('.po-path')].map((e) => e.textContent.trim())
+            return {
+              card: !!box.querySelector('.pol-origin'),
+              files: paths.length,
+              abs: paths.every((p) => p.startsWith('/') || /^[A-Za-z]:[\\\\/]/.test(p)),
+              paths,
+              target: [...box.querySelectorAll('.po-file.target')].length,
+              switches: box.querySelectorAll('.po-switch').length,
+              loading: !!box.querySelector('.po-loading'),
+              notes: [...box.querySelectorAll('.po-note')].map((e) => e.textContent.trim())
+            }
+          })()`)) as {
+            card: boolean
+            files: number
+            abs: boolean
+            target: number
+            switches: number
+            loading: boolean
+            notes: string[]
+          } | null
+          console.log(
+            `[smoke] ${
+              poUI && poUI.card && poUI.files >= 1 && poUI.abs && !poUI.loading
+                ? 'PASS'
+                : 'FAIL'
+            } compose 容器列出项目配置文件路径 ${JSON.stringify(poUI)}`
+          )
+          /* 配置文件在这台机器上读得到（target=1）才给两个开关；
+             读不到（别人的机器部署过来的）就只留说明，不给能点的开关 */
+          const switchOk = poUI?.target === 1
+            ? poUI.switches === 2 && poUI.notes.length >= 0
+            : poUI?.switches === 0 && (poUI?.notes.length ?? 0) > 0
+          console.log(
+            `[smoke] ${switchOk ? 'PASS' : 'FAIL'} 开关跟着落点走：可写才给「写入配置文件」 ${JSON.stringify({
+              switches: poUI?.switches,
+              target: poUI?.target,
+              notes: poUI?.notes
+            })}`
+          )
+          await shot('thshell-docker-compose-origin.png')
+          // 浅色下这块是新加的：卡片里套文件行，底色差太近就会糊成一片，拍一张留档
+          const themeC = (await js(`document.documentElement.dataset.theme || 'dark'`)) as string
+          await js(`document.documentElement.dataset.theme = 'light'`)
+          await wait(500)
+          await shot('thshell-docker-compose-origin-light.png')
+          await js(`document.documentElement.dataset.theme = ${JSON.stringify(themeC)}`)
+          await wait(300)
+          await js(`(() => {
+            ;[...(document.querySelectorAll('.pol-dialog .el-button') || [])].find((b) =>
+              b.textContent.includes('取消')
+            )?.click()
+          })()`)
+          await wait(600)
+        } else {
+          console.log('[smoke] SKIP compose 来源：这台机器上没有 compose 起的容器')
+        }
+
+        /* 分段读取是写文件的地基：标记错一个字节，回写给 yml 的内容就废了。
+           这里拿真实 SSH 只读验一遍（存在的文件 / 不存在的文件），不碰任何 compose 配置。 */
+        const rawSid = (await js(
+          `window.__store?.tabs.find((t) => t.sessionId)?.sessionId || ''`
+        )) as string
+        if (rawSid) {
+          try {
+            const probe = await readComposeFiles((cmd) => ssh.exec(rawSid, cmd), [
+              '/etc/hostname',
+              '/tmp/ths-verify-missing.yml'
+            ])
+            const ok =
+              probe.length === 2 && probe[0].exists && probe[0].text.trim().length > 0 && !probe[1].exists
+            console.log(
+              `[smoke] ${ok ? 'PASS' : 'FAIL'} 配置文件分段读取分得清「有」和「没有」 ${JSON.stringify(
+                probe.map((p) => ({ f: p.file, e: p.exists, w: p.writable, len: p.text.length }))
+              )}`
+            )
+          } catch (err) {
+            console.log('[smoke] FAIL 配置文件分段读取抛错', err instanceof Error ? err.message : err)
+          }
+        }
+
         await shot('thshell-docker-containers.png')
         } // ── /container
 
@@ -2506,6 +2817,23 @@ function createWindow(): void {
         })()`)) as boolean
         console.log(`[smoke] ${jumpShown && jumpedBack ? 'PASS' : 'FAIL'} 上翻浮出「跳到最新」且点击回到底部`)
 
+        /* 着色后的结构：每一行是一个块级 span。整行底色要靠它铺满宽度，
+           纯文本 pre 做不到 —— 但也不能把行拼成一坨，所以块级 + 行数对得上都要验。
+           "这一行有没有颜色"取决于容器的日志格式，认不出来时本来就不该上色，只记不判。 */
+        const shape = (await js(`(() => {
+          const body = document.querySelector('.log-body')
+          const rows = [...(body?.querySelectorAll('.lg-row') || [])]
+          return {
+            rows: rows.length,
+            block: rows[0] ? getComputedStyle(rows[0]).display : '',
+            colored: (body?.querySelectorAll('[class*="lg-"][class*="lg-"]') || []).length,
+            textLen: (body?.textContent || '').length
+          }
+        })()`)) as Record<string, any>
+        console.log(
+          `[smoke] ${shape.rows > 0 && shape.block === 'block' && shape.textLen > 40 ? 'PASS' : 'FAIL'} 每行是独立块级行（可铺整行底色） ${JSON.stringify(shape)}`
+        )
+
         /**
          * 选中复制。三道坎：
          * 1. body 上是 user-select: none（界面文字本来不该被拖选），日志区得单独放开；
@@ -2516,9 +2844,14 @@ function createWindow(): void {
           const el = document.querySelector('.log-body')
           const sel = window.getSelection()
           if (!el || !sel) return null
-          const node = el.firstChild
-          if (!node || node.nodeType !== 3) return null
-          sel.setBaseAndExtent(node, 0, node, Math.min(160, node.textContent.length))
+          // 每一行现在是块级 span，行首往往又是一个着色的 span（时间戳），
+          // 所以 firstChild 可能是元素。这里直接选整行的内容 —— 也比选"第一个文本节点"
+          // 更接近用户的真实动作（人拖的是一行字，不是一个着色片段）
+          const row = el.querySelector('.lg-row') || el
+          const range = document.createRange()
+          range.selectNodeContents(row)
+          sel.removeAllRanges()
+          sel.addRange(range)
           return {
             selectable: getComputedStyle(el).userSelect === 'text',
             picked: sel.toString().trim().length
@@ -2697,7 +3030,89 @@ function createWindow(): void {
         )) as number
         console.log(`[smoke] ${snapLen > 20 ? 'PASS' : 'FAIL'} 静态快照刷新仍有内容 ${snapLen}`)
 
-        await js(`document.querySelector('.log-dialog .el-dialog__headerbtn')?.click()`)
+        /* ---------- 窗口三颗按钮 ----------
+           和文件管理器的日志窗口同一套（用户要求两处别有两种样子）。
+           不只数图标：点了要真变尺寸 —— 光画三个按钮不接线的界面，看着也一样。 */
+        const winUI = (await js(`(() => {
+          const box = document.querySelector('.dk-log')
+          return {
+            labels: [...(box?.querySelectorAll('.win-ctl .wc') || [])].map((b) => b.getAttribute('aria-label')),
+            head: !!box?.querySelector('.log-head'),
+            badge: (box?.querySelector('.log-badge')?.textContent || '').trim(),
+            name: (box?.querySelector('.log-name')?.textContent || '').trim(),
+            // 诊断：失败时要看清"是不是一开就是最大化"、"有没有残留的第二个弹窗"
+            cls: box?.className || '',
+            copies: document.querySelectorAll('.dk-log').length
+          }
+        })()`)) as Record<string, any>
+        console.log(
+          `[smoke] ${winUI.head && ['最小化', '最大化', '关闭'].every((k) => winUI.labels.includes(k)) ? 'PASS' : 'FAIL'} 日志窗口带最小化/最大化/关闭 ${JSON.stringify(winUI)}`
+        )
+
+        const widthOf = async () =>
+          (await js(`Math.round(document.querySelector('.dk-log').getBoundingClientRect().width)`)) as number
+        const clickWin = (label: string) =>
+          js(
+            `[...document.querySelectorAll('.dk-log .win-ctl .wc')].find((b) => b.getAttribute('aria-label') === ${JSON.stringify(label)})?.click()`
+          )
+
+        const normalW = await widthOf()
+        await clickWin('最大化')
+        await wait(500)
+        const maxW = await widthOf()
+        /* 最大化后日志区要真长高，而且深色底不能丢 —— 用计算样式验，
+           别靠截图的像素判断（截图在合成层上有时候会漏画背景）。
+           底色挂在 .log-wrap 上（不挂在被 flex 拉伸的 <pre> 上），所以这里读 wrap。 */
+        const maxStyle = (await js(`(() => {
+          const body = document.querySelector('.log-body')
+          const wrap = document.querySelector('.log-wrap')
+          const wcs = wrap ? getComputedStyle(wrap) : null
+          const foot = document.querySelector('.dk-log .el-dialog__footer')
+          return {
+            bg: wcs?.backgroundColor || '',
+            color: body ? getComputedStyle(body).color : '',
+            bodyH: Math.round(body?.getBoundingClientRect().height || 0),
+            wrapH: Math.round(wrap?.getBoundingClientRect().height || 0),
+            /* 正文底边到页脚顶边的空隙：最大化时该是页脚自己的内边距（约 20px），
+               多出来就是没铺满 */
+            gap: foot && wrap ? Math.round(foot.getBoundingClientRect().top - wrap.getBoundingClientRect().bottom) : -1
+          }
+        })()`)) as { bg: string; color: string; bodyH: number; wrapH: number; gap: number }
+        await shot('thshell-docker-log-max.png')
+        await clickWin('还原窗口')
+        await wait(500)
+        const backW = await widthOf()
+        await clickWin('最小化')
+        await wait(400)
+        const minW = await widthOf()
+        const minState = (await js(`(() => {
+          const box = document.querySelector('.dk-log')
+          const body = box?.querySelector('.el-dialog__body')
+          return {
+            bodyHidden: !!body && getComputedStyle(body).display === 'none',
+            h: Math.round(box.getBoundingClientRect().height),
+            right: Math.round(window.innerWidth - box.getBoundingClientRect().right),
+            name: (box?.querySelector('.log-name')?.textContent || '').trim()
+          }
+        })()`)) as { bodyHidden: boolean; h: number; right: number; name: string }
+        await shot('thshell-docker-log-min.png')
+        await clickWin('展开')
+        await wait(400)
+
+        console.log(
+          `[smoke] ${maxW > normalW + 40 ? 'PASS' : 'FAIL'} 最大化后窗口变宽（${normalW} → ${maxW}）`
+        )
+        console.log(
+          `[smoke] ${maxStyle.bg === 'rgb(11, 15, 21)' && maxStyle.bodyH > 300 && maxStyle.bodyH > maxStyle.wrapH - 6 && maxStyle.gap >= 0 && maxStyle.gap < 48 ? 'PASS' : 'FAIL'} 最大化后日志区铺满且深色底没丢 ${JSON.stringify(maxStyle)}`
+        )
+        console.log(
+          `[smoke] ${Math.abs(backW - normalW) < 8 ? 'PASS' : 'FAIL'} 还原回原尺寸（${backW}）`
+        )
+        console.log(
+          `[smoke] ${minW === 320 && minState.bodyHidden && minState.h < 80 ? 'PASS' : 'FAIL'} 最小化成右下角小条（正文仍在 DOM 不过断流） ${JSON.stringify({ minW, ...minState })}`
+        )
+
+        await js(`document.querySelector('.dk-log .win-ctl .wc.close')?.click()`)
         await wait(600)
         console.log(
           `[smoke] ${dockerLogStreams.size === 0 ? 'PASS' : 'FAIL'} 关闭面板后日志流清零（不泄漏通道） ${dockerLogStreams.size} 条`
@@ -4300,6 +4715,24 @@ function createWindow(): void {
         const fake = path.join(dir, 'fake.log')
         const huge = path.join(dir, 'huge.log')
 
+        /* 着色用的样本：一台真实的机器上，五种格式里最该看清的都在这一份里 ——
+           时间戳、真发生过的级别、IP:端口、耗时、带引号的 JSON。
+           用它验"各类角色都上了色"，也用它出截图看配色是不是太花。 */
+        const deco = path.join(dir, 'deco.log')
+        fs.writeFileSync(
+          deco,
+          [
+            '2026-12-07T06:53:42.459120384Z INFO  api 服务已启动 :8080 pid 1234',
+            '2026-12-07T06:53:43.100000000Z WARN  慢查询 1280ms 来自 10.0.3.7:5432',
+            '2026-12-07T06:53:44.200000000Z ERROR dial tcp 10.0.3.7:5432: connection refused（重试 3/5）',
+            '2026-12-07T06:53:44.200000001Z \tat com.thupdi.plan.DxydService.calc(DxydService.java:297)',
+            '2026-12-07T06:53:45.300000000Z DEBUG GET /api/v1/plan?id=7 -> 200 耗时 24ms',
+            '2026-12-07T06:53:46.400000000Z ERROR {"level":"error","msg":"postgres down","retry":3}',
+            '2026-12-07T06:53:47.500000000Z INFO  批次 214 指标回填完成，写入 8931 行',
+            ''
+          ].join('\n')
+        )
+
         const row = (n: number) => `2026-11-10 10:00:00 INFO 第 ${n} 行 请求完成`
         fs.writeFileSync(many, Array.from({ length: 10000 }, (_, i) => row(i + 1)).join('\n') + '\n')
         fs.writeFileSync(short, Array.from({ length: 50 }, (_, i) => row(i + 1)).join('\n') + '\n')
@@ -4410,7 +4843,7 @@ function createWindow(): void {
 
         const readDlg = () =>
           js(`(() => {
-            const dlg = document.querySelector('.log-dialog')
+            const dlg = document.querySelector('.log-file')
             if (!dlg) return { open: false }
             const overlay = dlg.closest('.el-overlay') || dlg
             const lines = [...dlg.querySelectorAll('.cm-line')].map((l) => l.textContent)
@@ -4424,9 +4857,19 @@ function createWindow(): void {
               saveBtn: [...dlg.querySelectorAll('.el-button')].some((b) => b.textContent.includes('保存')),
               editable: content?.getAttribute('contenteditable') ?? 'missing',
               last: lines.filter((l) => l && l.trim()).pop() || '',
+              first: lines.filter((l) => l && l.trim())[0] || '',
               lineCount: lines.length,
               gutter: !!dlg.querySelector('.cm-gutter'),
               atBottom: scroller ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 40 : false,
+              // 诊断：atBottom 是算出来的，出问题时得看原始三项，否则只能猜
+              scroll: scroller
+                ? {
+                    top: Math.round(scroller.scrollTop),
+                    h: Math.round(scroller.scrollHeight),
+                    view: Math.round(scroller.clientHeight),
+                    wrapH: Math.round(dlg.querySelector('.log-wrap')?.getBoundingClientRect().height || 0)
+                  }
+                : null,
               // 编辑器弹窗不该被打开
               editorOpen: !!document.querySelector('.edit-dialog')
             }
@@ -4449,10 +4892,29 @@ function createWindow(): void {
         push('编辑器是真只读', ui.editable === 'false', `contenteditable=${ui.editable}`)
         // 行号从 1 开始数会让人以为那是文件真实行号（第 477 行其实是第 9977 行），日志里不要它
         push('日志不显示行号', ui.gutter === false, ui.gutter ? '还挂着行号栏' : '')
-        push('打开就停在最新一行', ui.atBottom === true, `已渲染 ${ui.lineCount} 行，last=${String(ui.last).slice(-18)}`)
+        push('打开就停在最新一行', ui.atBottom === true, `已渲染 ${ui.lineCount} 行，first=${String(ui.first).slice(0, 24)}，last=${String(ui.last).slice(-18)}，scroll=${JSON.stringify(ui.scroll)}`)
+
+        /* ---------- 日志着色 ----------
+           只验"类挂上了、颜色真的不一样"。像素级观感靠截图看，
+           这里防的是"着色整块没生效"—— 换编辑器、换插件时最容易静默丢掉，
+           界面上看不出坏，只是所有日志又变回一片灰。 */
+        const colorInfo = (await js(`(() => {
+          const sel = '.log-file .log-wrap '
+          const cs = (el) => (el ? getComputedStyle(el).color : '')
+          return {
+            ts: cs(document.querySelector(sel + '.lg-ts')),
+            lvl: cs(document.querySelector(sel + '.lg-lvl-info')),
+            lines: document.querySelectorAll(sel + '.cm-line').length
+          }
+        })()`)) as Record<string, any>
+        push(
+          '时间戳和级别分了颜色（日志着色已生效）',
+          !!colorInfo.ts && !!colorInfo.lvl && colorInfo.ts !== colorInfo.lvl,
+          JSON.stringify(colorInfo)
+        )
 
         // ---------- 行数可调 ----------
-        await js(`document.querySelector('.log-dialog .log-pick .el-select__wrapper')?.click()`)
+        await js(`document.querySelector('.log-file .log-pick .el-select__wrapper')?.click()`)
         await wait(600)
         await js(`(() => {
           const items = [...document.querySelectorAll('.el-select-dropdown__item')]
@@ -4467,12 +4929,152 @@ function createWindow(): void {
 
         // ---------- 实时：往文件里追加一行，自动刷新要能看见 ----------
         // 这一条才是"实时读取"的真正含义 —— 不是打开时读一次就完了
-        await js(`document.querySelector('.log-dialog .log-bar .el-checkbox')?.click()`)
+        await js(`document.querySelector('.log-file .log-bar .el-checkbox')?.click()`)
         await wait(400)
         fs.appendFileSync(many, '2026-11-10 10:30:00 ERROR 刚刚写进去的一行\n')
         await wait(4500)
         ui = (await readDlg()) as Record<string, any>
         push('自动刷新读到了新写入的行', String(ui.last).includes('刚刚写进去的一行'), String(ui.last).slice(-22))
+
+        // ERROR 行要整行铺底色：只给字上色还得一行行找，整行浅红才是"扫一眼就知道出事"
+        const errRow = (await js(`(() => {
+          const sel = '.log-file .log-wrap '
+          const rows = [...document.querySelectorAll(sel + '.cm-line.lg-row-err')]
+          const last = rows[rows.length - 1]
+          return {
+            count: rows.length,
+            text: (last?.textContent || '').slice(-20),
+            bg: last ? getComputedStyle(last).backgroundColor : ''
+          }
+        })()`)) as Record<string, any>
+        push(
+          'ERROR 行整行铺底色',
+          errRow.count > 0 && errRow.bg !== 'rgba(0, 0, 0, 0)' && String(errRow.text).includes('刚刚写进去'),
+          JSON.stringify(errRow)
+        )
+
+        /* ---------- 选中 / 全选 / 复制 ----------
+           只读编辑器是 contenteditable=false，选文本靠浏览器原生选区；
+           而 body 上是 user-select:none（界面文字本来不该被拖选），没单独放开的话
+           鼠标划过不出蓝框、Ctrl+C 拿不到内容、右键也没有「复制」项。
+           这里验的是"选择机制到底通不通"，不是"看着像能选"。 */
+        const pickSel = (await js(`(() => {
+          const content = document.querySelector('.log-file .log-wrap .cm-content')
+          if (!content) return { miss: true }
+          // 取视口内可见的行：日志默认停在最底部，队列前几行在滚动区外，
+          // 那里 getBoundingClientRect().top 是负的，鼠标事件会落到窗口外
+          const line = [...content.querySelectorAll('.cm-line')]
+            .filter((l) => (l.textContent || '').trim())
+            .find((l) => {
+              const t = l.getBoundingClientRect()
+              return t.top > 120 && t.bottom < window.innerHeight - 80 && t.width > 120
+            })
+          if (!line) return { miss: true }
+          const r = line.getBoundingClientRect()
+          // 用原生 Range 复现"拖选一行"的结果：后续 Ctrl+C / 右键读的是同一份原生选区，
+          // 机制不通过（user-select 没放开）时这里就选不出字来
+          const range = document.createRange()
+          range.selectNodeContents(line)
+          const sel = window.getSelection()
+          sel.removeAllRanges()
+          sel.addRange(range)
+          return {
+            userSelect: getComputedStyle(content).userSelect,
+            picked: sel.toString().length,
+            head: sel.toString().slice(0, 16),
+            x1: Math.round(r.left + 4),
+            x2: Math.round(r.left + Math.min(r.width - 4, 240)),
+            y: Math.round(r.top + r.height / 2)
+          }
+        })()`)) as Record<string, any>
+        push(
+          '日志正文能拖选（user-select 已放开，选区可建立）',
+          pickSel?.userSelect === 'text' && (pickSel?.picked ?? 0) > 4,
+          JSON.stringify({ ...pickSel, head: undefined })
+        )
+
+        /* 再走一次真实输入管线（sendInputEvent）确认鼠标拖拽方向也通。
+           注意：Electron 的 MouseInputEvent 没有 buttons 字段，模拟不出"按住拖动"，
+           这条只做信息输出 —— 真机拖拽由上面的原生选区机制保证，不拿它当断言。 */
+        if (pickSel?.x1) {
+          mainWindow!.webContents.sendInputEvent({
+            type: 'mouseDown',
+            x: pickSel.x1,
+            y: pickSel.y,
+            button: 'left',
+            clickCount: 1
+          })
+          await wait(50)
+          mainWindow!.webContents.sendInputEvent({
+            type: 'mouseMove',
+            x: Math.round((pickSel.x1 + pickSel.x2) / 2),
+            y: pickSel.y,
+            button: 'left'
+          })
+          await wait(40)
+          mainWindow!.webContents.sendInputEvent({
+            type: 'mouseMove',
+            x: pickSel.x2,
+            y: pickSel.y,
+            button: 'left'
+          })
+          await wait(40)
+          mainWindow!.webContents.sendInputEvent({
+            type: 'mouseUp',
+            x: pickSel.x2,
+            y: pickSel.y,
+            button: 'left',
+            clickCount: 1
+          })
+          await wait(200)
+          // 拖拽会清掉刚才用 Range 设的选区，这里补回去，后面 Ctrl+C 才有东西可复制
+          await js(`(() => {
+            const content = document.querySelector('.log-file .log-wrap .cm-content')
+            const line = [...content.querySelectorAll('.cm-line')].find((l) =>
+              (l.textContent || '').trim()
+            )
+            if (!line) return
+            const range = document.createRange()
+            range.selectNodeContents(line)
+            const sel = window.getSelection()
+            sel.removeAllRanges()
+            sel.addRange(range)
+          })()`)
+        }
+
+        await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true }))`)
+        await wait(300)
+        const clipPick = clipboard.readText()
+        push(
+          'Ctrl+C 复制选中日志',
+          !!pickSel?.head && clipPick.includes(pickSel.head.slice(0, 8)),
+          `${clipPick.length} 字符`
+        )
+
+        // Ctrl+A 只圈日志正文：弹窗开着时文件列表在下面，不能被一起选进去
+        await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true }))`)
+        await wait(300)
+        const selAll = (await js(`(() => {
+          const sel = window.getSelection()
+          const content = document.querySelector('.log-file .log-wrap .cm-content')
+          return { len: sel ? sel.toString().length : 0, total: content ? content.textContent.length : 0 }
+        })()`)) as Record<string, any>
+        push('Ctrl+A 全选日志正文', selAll.len > 50 && selAll.len >= selAll.total * 0.9, JSON.stringify(selAll))
+
+        // 大段日志拖选容易漏行，「复制全部」要能一键拿全文（和 Docker 日志一致）
+        await js(`(() => {
+          const b = [...document.querySelectorAll('.log-file .el-button')].find((x) =>
+            (x.textContent || '').includes('复制全部')
+          )
+          b?.click()
+        })()`)
+        await wait(400)
+        const clipAll = clipboard.readText()
+        push(
+          '「复制全部」把整篇写进剪贴板',
+          clipAll.includes('刚刚写进去的一行') && clipAll.length > 200,
+          `${clipAll.length} 字符`
+        )
 
         // ---------- 远程链路：SFTP 的 open / 定位 read / close 也要过一遍 ----------
         // 本地的 loop 好验，远程那套"读不满要再往前翻倍"最容易出错，得真连一台机器读
@@ -4519,7 +5121,7 @@ function createWindow(): void {
         /* 日志弹窗是三段结构（路径行 + 工具条 + 编辑器），最大化最容易在这里翻车：
            工具条被 flex 压扁 / 编辑器没跟着长高 */
         const readLogBox = `(() => {
-          const dlg = document.querySelector('.log-dialog')
+          const dlg = document.querySelector('.log-file')
           if (!dlg) return null
           const r = dlg.getBoundingClientRect()
           const cm = dlg.querySelector('.cm-editor')
@@ -4536,8 +5138,9 @@ function createWindow(): void {
         })()`
         type LogBox = { vh: number; h: number; bottom: number; cmH: number; barH: number; pickH: number }
         const lb0 = (await js(readLogBox)) as LogBox | null
+        // 窗口按钮只有 aria-label，没有 title（悬停文案是 el-tooltip 包出来的）
         await js(
-          `[...document.querySelectorAll('.log-dialog .win-ctl .wc')].find((b) => (b.getAttribute('title') || '').startsWith('最大化'))?.click()`
+          `[...document.querySelectorAll('.log-file .win-ctl .wc')].find((b) => (b.getAttribute('aria-label') || '').startsWith('最大化'))?.click()`
         )
         await wait(600)
         const lbMax = (await js(readLogBox)) as LogBox | null
@@ -4555,7 +5158,7 @@ function createWindow(): void {
         await shot('thshell-log-max.png')
         // 还原回原尺寸：后面还要用底栏的「关闭」走一遍正常关窗
         await js(
-          `[...document.querySelectorAll('.log-dialog .win-ctl .wc')].find((b) => (b.getAttribute('title') || '').startsWith('还原'))?.click()`
+          `[...document.querySelectorAll('.log-file .win-ctl .wc')].find((b) => (b.getAttribute('aria-label') || '').startsWith('还原'))?.click()`
         )
         await wait(400)
         const lbBack = (await js(readLogBox)) as LogBox | null
@@ -4565,10 +5168,97 @@ function createWindow(): void {
           `${lbMax?.h} → ${lbBack?.h}px（原 ${lb0?.h}）`
         )
 
+        /* ---------- 着色：该上的都上了 ----------
+           前面那条只验"上色生效"（两类颜色不同就算过）。这里验"该上的都上了"：
+           一份真实样本里 时间/级别/IP/数字/字符串/堆栈 六类必须都有，
+           缺一类就是词法漏了分支 —— 这类漏法在界面上只表现为"某段没颜色"，很难看出来。 */
+        await js(`(() => {
+          const b = [...document.querySelectorAll('.log-file .el-button')].find((x) => x.textContent.includes('关闭'))
+          b?.click()
+        })()`)
+        await wait(700)
+        await js(`(() => {
+          const rows = document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row') || []
+          const row = [...rows].find((r) => r.textContent.includes('deco.log'))
+          row?.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }))
+          return 'ok'
+        })()`)
+        await wait(1600)
+        /* 主题得先定下来：用户自己的配置可能是浅色（这台机器上就是），
+           断言不能靠"默认看起来是深色"，否则两种状态都会取到同一套色，
+           这条检查就变成了永真。原值留到最后还原。 */
+        const origTheme = (await js(`document.documentElement.dataset.theme || 'dark'`)) as string
+        await js(`document.documentElement.dataset.theme = 'dark'`)
+        await wait(600)
+        const decoUI = (await js(`(() => {
+          const box = document.querySelector('.log-file .log-wrap')
+          const n = (s) => (box?.querySelectorAll(s) || []).length
+          const err = box?.querySelector('.cm-line.lg-row-err')
+          return {
+            title: (document.querySelector('.log-file .edit-name')?.textContent || '').trim(),
+            ts: n('.lg-ts'),
+            err: n('.lg-lvl-err'),
+            warn: n('.lg-lvl-warn'),
+            info: n('.lg-lvl-info'),
+            ip: n('.lg-ip'),
+            num: n('.lg-num'),
+            str: n('.lg-str'),
+            stack: n('.lg-stack'),
+            rowErr: n('.cm-line.lg-row-err'),
+            rowBg: err ? getComputedStyle(err).backgroundColor : '',
+            tsColor: box?.querySelector('.lg-ts') ? getComputedStyle(box.querySelector('.lg-ts')).color : '',
+            errColor: box?.querySelector('.lg-lvl-err') ? getComputedStyle(box.querySelector('.lg-lvl-err')).color : ''
+          }
+        })()`)) as Record<string, any>
+        push(
+          '六类角色都上了色（时间/级别/IP/数字/字符串/堆栈）',
+          decoUI.title.includes('deco.log') &&
+            ['ts', 'err', 'warn', 'info', 'ip', 'num', 'str', 'stack'].every((k) => (decoUI[k] ?? 0) > 0),
+          JSON.stringify(decoUI)
+        )
+        push(
+          'ERROR 行整行浅红底',
+          decoUI.rowErr > 0 && decoUI.rowBg !== 'rgba(0, 0, 0, 0)',
+          JSON.stringify({ rows: decoUI.rowErr, bg: decoUI.rowBg })
+        )
+        await shot('thshell-log-deco.png')
+
+        /* 浅色主题：白底上同一套色会全垮（对比度掉到 2:1 以下），所以调色板有单独一组。
+           这里验"覆盖真的生效了" —— 忘了写浅色覆盖时，界面上只是"有点淡"，很难察觉。 */
+        await js(`document.documentElement.dataset.theme = 'light'`)
+        await wait(700)
+        const lightUI = (await js(`(() => {
+          const box = document.querySelector('.log-file .log-wrap')
+          const colorOf = (s) => {
+            const el = box?.querySelector(s)
+            return el ? getComputedStyle(el).color : ''
+          }
+          const err = box?.querySelector('.cm-line.lg-row-err')
+          return {
+            theme: document.documentElement.dataset.theme || '',
+            ts: colorOf('.lg-ts'),
+            err: colorOf('.lg-lvl-err'),
+            rowBg: err ? getComputedStyle(err).backgroundColor : ''
+          }
+        })()`)) as Record<string, any>
+        push(
+          '浅色主题有单独的日志配色',
+          lightUI.theme === 'light' && !!lightUI.ts && lightUI.ts !== decoUI.tsColor && lightUI.err !== decoUI.errColor,
+          JSON.stringify({ light: lightUI, dark: { ts: decoUI.tsColor, err: decoUI.errColor } })
+        )
+        await shot('thshell-log-deco-light.png')
+        await js(`document.documentElement.dataset.theme = ${JSON.stringify(origTheme)}`)
+        await wait(500)
+        await js(`(() => {
+          const b = [...document.querySelectorAll('.log-file .el-button')].find((x) => x.textContent.includes('关闭'))
+          b?.click()
+        })()`)
+        await wait(700)
+
         // ---------- 底栏图标语义：眼睛=看、笔=改，重命名不能再抢那支笔 ----------
         // 关掉弹窗，选中 many.log，然后看底栏第 4 个按钮（打开）是不是换成了「查看日志」
         await js(`(() => {
-          const b = [...document.querySelectorAll('.log-dialog .el-button')].find((x) => x.textContent.includes('关闭'))
+          const b = [...document.querySelectorAll('.log-file .el-button')].find((x) => x.textContent.includes('关闭'))
           b?.click()
         })()`)
         await wait(700)
@@ -6972,31 +7662,99 @@ function createWindow(): void {
             JSON.stringify(searched)
           )
 
-          /* 开机自启开关：只有 enabled / disabled 该渲染成可点胶囊，
-           * static / indirect / masked 保持纯文字 —— 那些 enable 会直接报错，不能给人可点的错觉 */
+          /* 开机自启：enabled / disabled 渲染成开关，static / indirect / masked 只能是标签 ——
+           * 后几种 enable 会直接报错，给个能拨的开关等于骗人。 */
           const bootCells = (await js(`(() => {
             const rows = [...document.querySelectorAll('.svc .row')]
-            const btn = rows.filter((r) => r.querySelector('.boot-btn'))
-            const texts = [...new Set(btn.map((r) => (r.querySelector('.boot-btn')?.textContent || '').trim()))]
-            const stat = rows.filter((r) => !r.querySelector('.boot-btn') && r.querySelector('.boot'))
+            const withSw = rows.filter((r) => r.querySelector('.c-boot .el-switch'))
+            const withTag = rows.filter((r) => !r.querySelector('.c-boot .el-switch') && r.querySelector('.c-boot .boot'))
             return {
-              buttons: btn.length,
-              texts,
-              plain: stat.length,
-              // 可点的必须带边框，否则跟纯状态文字分不出来
-              bordered: btn.every((r) => {
-                const s = getComputedStyle(r.querySelector('.boot-btn'))
-                return s.borderTopWidth !== '0px' && s.cursor === 'pointer'
-              })
+              switches: withSw.length,
+              tags: withTag.length,
+              tagTexts: [...new Set(withTag.map((r) => (r.querySelector('.boot')?.textContent || '').trim()))],
+              // 开关得是活的：真正的 checkbox 带 role/aria-checked，且没被禁用
+              live: withSw.filter((r) => {
+                const el = r.querySelector('.el-switch')
+                const input = el?.querySelector('.el-switch__input')
+                return (
+                  !!input?.getAttribute('aria-checked') &&
+                  !el?.classList.contains('is-disabled')
+                )
+              }).length
             }
-          })()`)) as { buttons: number; texts: string[]; plain: number; bordered: boolean }
-          const onlyToggleable = bootCells.texts.every((t) =>
-            ['开机自启', '手动', '临时启用'].includes(t)
+          })()`)) as {
+            switches: number
+            tags: number
+            tagTexts: string[]
+            live: number
+          }
+          // 标签只该出现在「本来就没有独立开关」的状态上
+          const tagOk = bootCells.tagTexts.every((t) =>
+            ['被依赖', '已屏蔽', '生成', '—', '临时启用'].includes(t)
           )
           push(
-            '开机列只有 enabled/disabled 渲染成可点胶囊',
-            bootCells.buttons > 0 && onlyToggleable && bootCells.bordered,
+            '开机自启列：能切的用开关，不能切的用标签',
+            bootCells.switches > 0 && bootCells.live === bootCells.switches && bootCells.tags > 0 && tagOk,
             JSON.stringify(bootCells)
+          )
+
+          /* 拨一下再取消：确认框必须出现，取消后开关要回弹 ——
+           * 只验到「弹框 + 撤销」，不真发 enable/disable，冒烟不能改这台机器的开机配置 */
+          const beforeClick = (await js(`(() => {
+            const row = [...document.querySelectorAll('.svc .row')].find((r) => {
+              const el = r.querySelector('.c-boot .el-switch')
+              return el && !el.classList.contains('is-disabled')
+            })
+            const el = row?.querySelector('.c-boot .el-switch')
+            if (!el) return null
+            window.__bootName = (row.querySelector('.c-name')?.textContent || '').trim()
+            el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+            return { name: window.__bootName, checked: el.classList.contains('is-checked') }
+          })()`)) as { name: string; checked: boolean } | null
+          await wait(600)
+          const confirmBox = (await js(`(() => {
+            const m = document.querySelector('.el-message-box')
+            if (!m) return null
+            const btns = [...m.querySelectorAll('.el-message-box__btns .el-button')]
+            return {
+              title: (m.querySelector('.el-message-box__title')?.textContent || '').trim(),
+              msg: (m.querySelector('.el-message-box__message')?.textContent || '').trim(),
+              buttons: btns.map((b) => (b.textContent || '').trim())
+            }
+          })()`)) as { title: string; msg: string; buttons: string[] } | null
+          // 取消 = cancelButtonText「取消」那颗，别点错成会真执行的确认键
+          await js(`(() => {
+            const m = document.querySelector('.el-message-box')
+            const b = [...(m?.querySelectorAll('.el-message-box__btns .el-button') || [])].find(
+              (x) => (x.textContent || '').trim() === '取消'
+            )
+            b?.click()
+          })()`)
+          await wait(500)
+          const afterCancel = (await js(`(() => {
+            const row = [...document.querySelectorAll('.svc .row')].find(
+              (r) => (r.querySelector('.c-name')?.textContent || '').trim() === window.__bootName
+            )
+            const el = row?.querySelector('.c-boot .el-switch')
+            // MessageBox 关掉后节点仍然留在 body 里（v-show），所以不能只用 querySelector 判空，
+            // 要看外层 overlay 是不是真的 display:none
+            const mask = document.querySelector('.el-overlay.is-message-box')
+            return {
+              checked: !!el?.classList.contains('is-checked'),
+              boxGone: !mask || getComputedStyle(mask).display === 'none'
+            }
+          })()`)) as { checked: boolean; boxGone: boolean } | null
+          push(
+            '拨开关会先问一句，取消后状态不变',
+            !!beforeClick &&
+              !!confirmBox &&
+              /开机自启/.test(confirmBox.title) &&
+              confirmBox.msg.includes(beforeClick.name) &&
+              confirmBox.buttons.includes('取消') &&
+              !!afterCancel &&
+              afterCancel.boxGone &&
+              afterCancel.checked === beforeClick.checked,
+            JSON.stringify({ beforeClick, confirmBox, afterCancel })
           )
 
           await wait(300)
@@ -10165,6 +10923,28 @@ function registerIpc(): void {
   register('docker:containers', (sessionId: string) => dockerContainers(dock(sessionId)))
   register('docker:container-action', (sessionId: string, id: string, action: any, force?: boolean) =>
     dockerContainerAction(dock(sessionId), id, action, force)
+  )
+  register(
+    'docker:container-restart-policy',
+    (sessionId: string, id: string, policy: any, retries?: number) =>
+      dockerUpdateRestart(dock(sessionId), id, policy, retries)
+  )
+  register('docker:compose-origin', (sessionId: string, id: string) =>
+    dockerComposeOrigin(dock(sessionId), id)
+  )
+  register(
+    'docker:apply-restart',
+    (
+      sessionId: string,
+      id: string,
+      policy: any,
+      retries?: number,
+      opts?: { writeConfig?: boolean; recreate?: boolean }
+    ) =>
+      dockerApplyRestart(dock(sessionId), id, policy, retries, {
+        writeConfig: opts?.writeConfig === true,
+        recreate: opts?.recreate === true
+      })
   )
   register('docker:container-logs', (sessionId: string, id: string, tail?: number, since?: string) =>
     dockerContainerLogs(dock(sessionId), id, tail, since)

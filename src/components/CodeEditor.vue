@@ -33,6 +33,7 @@ import {
 import { searchKeymap, highlightSelectionMatches } from '@codemirror/search'
 import { closeBrackets, closeBracketsKeymap, autocompletion, completionKeymap } from '@codemirror/autocomplete'
 import { oneDark, oneDarkHighlightStyle } from '@codemirror/theme-one-dark'
+import { logHighlight } from '../utils/cm-log'
 
 /* 语言包按需引入：都在这里静态 import，Vite 会做 tree-shake，没用到的不会进包 */
 import { json } from '@codemirror/lang-json'
@@ -61,6 +62,13 @@ const props = defineProps<{
    * 只在建编辑器时读一次，不做热切换（两个用处各开一个实例，不需要）。
    */
   lineNumbers?: boolean
+  /**
+   * `log` = 按日志着色：时间戳淡化、级别上色、ERROR/WARN 整行浅底、
+   * IP/URL/数字/引号串各自有颜色。切词规则在 `utils/log-format.ts`，
+   * 容器日志那边用的是同一份，两边颜色必须一致。
+   * 只在建编辑器时读一次（两个用处各开一个实例）。
+   */
+  mode?: 'text' | 'log'
 }>()
 
 const emit = defineEmits<{
@@ -217,6 +225,7 @@ function build(): void {
       ]),
       readonlyComp.of(readonlyExt(props.readonly)),
       langComp.of(languageFor(props.filename) ?? []),
+      props.mode === 'log' ? logHighlight() : [],
       themeComp.of(currentTheme()),
       EditorView.updateListener.of((u: ViewUpdate) => {
         if (u.docChanged) emit('update:modelValue', u.state.doc.toString())
@@ -304,6 +313,22 @@ defineExpose({
   height: 100%;
 }
 
+/*
+ * 只读编辑器必须能拖选复制。
+ *
+ * 全局 body 上是 `user-select: none`（界面文字本来不该被框选），CodeMirror 自己的
+ * 样式里又没声明 content 的 user-select —— 结果只读实例（`EditorView.editable.of(false)`，
+ * contenteditable=false）拖不出选区：鼠标能按住划过，但松手没有蓝框，Ctrl+C 和右键
+ * 也就都没有内容可复制。
+ *
+ * 只读态的文本选择是浏览器原生选择（CodeMirror 文档里 editable:false 就是为此设计的），
+ * 所以这里要显式把 user-select 放开；可编辑态不受影响（contenteditable 本身允许选择）。
+ */
+.cm-host :deep(.cm-content),
+.cm-host :deep(.cm-line) {
+  user-select: text;
+}
+
 .cm-host :deep(.cm-scroller) {
   font-family: var(--font-mono, 'Cascadia Code', 'JetBrains Mono', Consolas, monospace);
   line-height: 1.55;
@@ -326,4 +351,5 @@ defineExpose({
   border: 1px solid var(--border, #232c39);
   border-radius: 4px;
 }
+
 </style>

@@ -504,3 +504,238 @@ textarea {
   border-radius: 50%;
   background: var(--accent);
 }
+
+/* ==================== 弹窗的窗口态：最大化 / 最小化 ====================
+   文件管理器（编辑器 / 日志 / 预览）和 Docker（日志）共用这一套。
+   `.el-dialog` 本体、遮罩、`__body` / `__footer` 都是 Element Plus 自己建的，
+   而且 teleport 到 body，没有 scoped 的 data-v，所以只能在这里写全局选择器。
+
+   放这里而不是某个组件的 <style scoped> 里：两个面板都要用，
+   写在其中一边就成了隐式依赖 —— 哪天那个组件不加载，另一边的窗口态就悄悄失效了。 */
+
+/* 最大化：定高 + flex 列，让正文区自己吃掉剩下的高度。
+   不写 `height: calc(100vh - 148px)` 这种算法 —— 头部/底栏一改字号就得重算，
+   而且算多了会把底栏顶出屏幕。 */
+.el-dialog.max {
+  height: calc(100vh - 18px);
+  display: flex;
+  flex-direction: column;
+  margin-bottom: 0;
+}
+
+.el-dialog.max .el-dialog__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 路径行、工具条、搜索行不许被压：窗口矮的时候 flex 会先拿它们开刀，
+   结果 select 和按钮只剩半个 */
+.el-dialog.max .el-dialog__body :is(.edit-path, .log-bar, .log-tools, .log-search) {
+  flex: none;
+}
+
+/* 原先定高的几块内容（68vh / 58vh / 52vh / 62vh）在最大化时改成「占满剩余空间」。
+   多写一层 `.el-dialog__body`：组件里的 `.log-wrap[data-v-…]` 也是两个类的特异性，
+   只写 `.el-dialog.max .log-wrap` 的话谁赢取决于打包顺序 —— 这里必须无条件压过去。 */
+.el-dialog.max .el-dialog__body :is(.preview-body, .editor-wrap, .log-wrap) {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+
+/* Docker 日志是 <pre> 自己滚，外层只负责给高度 */
+.el-dialog.max .el-dialog__body .log-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.el-dialog.max .el-dialog__body .log-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+
+/* 最小化：整块对话框缩到右下角，正文和底栏只是 display:none —— 组件没卸载，
+   所以编辑器未保存的内容、PDF 已经画好的画布、图片的缩放位置、日志已读到的行都还在 */
+.el-dialog.min {
+  position: fixed;
+  right: 14px;
+  bottom: 30px;
+  top: auto;
+  left: auto;
+  margin: 0 !important;
+  width: 320px !important;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  cursor: pointer;
+  /* 遮罩被设成 pointer-events:none 后，这里必须自己收回来，否则小条也点不动 */
+  pointer-events: auto;
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.36);
+}
+
+/* 遮罩要「透明且不吃点击」：不然收起来之后后面的列表点不动，小条等于摆设 */
+.el-overlay:has(.el-dialog.min) {
+  background: transparent;
+  pointer-events: none;
+}
+
+.el-dialog.min .el-dialog__header {
+  padding: 0;
+  margin: 0;
+}
+
+.el-dialog.min .el-dialog__body,
+.el-dialog.min .el-dialog__footer {
+  display: none;
+}
+
+/* 多个弹窗可以同时被收起，各给一个固定档位 —— 都用 bottom:30px 的话它们会叠成一坨 */
+.el-dialog.log-file.min {
+  bottom: 68px;
+}
+
+.el-dialog.edit-dialog.min {
+  bottom: 106px;
+}
+
+.el-dialog.dk-log.min {
+  bottom: 68px;
+}
+
+/* ====================================================================
+ * 日志着色（.lg-*）
+ *
+ * 两个日志窗口共用：文件日志走 CodeEditor 的装饰（`utils/cm-log.ts`），
+ * 容器日志走 `<pre>` 里的 span（DockerPanel）。切词只有一份
+ * （`utils/log-format.ts`），配色也只有一份 —— 就这里。
+ *
+ * 只给四个色相：级别（红/黄/青）、地址（蓝）、数字（橙）、字符串（绿）。
+ * 时间戳、PID、堆栈、缩进一律灰掉：它们是每行都有的"坐标"，
+ * 一旦抢眼就等于没有重点；真正要一眼扫到的只有级别。
+ * ==================================================================== */
+.lg-row {
+  /* 容器日志里是 <pre> 的子元素，要撑成整行才能铺底色；
+     对 CodeMirror 的 .cm-line 来说本来就是块级，设了也无害 */
+  display: block;
+  /* 空行也得占一行高度，否则几十条空行连起来会让人以为日志断档 */
+  min-height: 1.55em;
+}
+
+.lg-ts,
+.lg-stack,
+.lg-pid,
+.lg-dim {
+  color: #66768c;
+}
+
+.lg-host {
+  color: #93c5fd;
+}
+
+.lg-ip,
+.lg-url {
+  color: #7dd3fc;
+}
+
+.lg-num {
+  color: #fdba74;
+}
+
+.lg-str {
+  color: #9ae6b4;
+}
+
+.lg-key {
+  color: #a5b4fc;
+}
+
+.lg-kw {
+  color: #c4b5fd;
+}
+
+.lg-lvl {
+  font-weight: 600;
+}
+
+.lg-lvl-err {
+  color: #f87171;
+}
+
+.lg-lvl-warn {
+  color: #fbbf24;
+}
+
+.lg-lvl-info {
+  color: #5eead4;
+}
+
+.lg-lvl-debug {
+  color: #8fa3b8;
+}
+
+/* 整行底色压到 10% 以下：再深一点，长日志里满屏红条反而不敢看 */
+.lg-row-err {
+  background: rgba(248, 113, 113, 0.1);
+}
+
+.lg-row-warn {
+  background: rgba(250, 204, 21, 0.07);
+}
+
+/* 浅色：同一组角色换一组深色值，白底上保证 ≥4.5:1 */
+html[data-theme='light'] .lg-ts,
+html[data-theme='light'] .lg-stack,
+html[data-theme='light'] .lg-pid,
+html[data-theme='light'] .lg-dim,
+html[data-theme='light'] .lg-lvl-debug {
+  color: #6b7280;
+}
+
+html[data-theme='light'] .lg-host {
+  color: #2563eb;
+}
+
+html[data-theme='light'] .lg-ip,
+html[data-theme='light'] .lg-url {
+  color: #0369a1;
+}
+
+html[data-theme='light'] .lg-num {
+  color: #b45309;
+}
+
+html[data-theme='light'] .lg-str {
+  color: #15803d;
+}
+
+html[data-theme='light'] .lg-key {
+  color: #4338ca;
+}
+
+html[data-theme='light'] .lg-kw {
+  color: #6d28d9;
+}
+
+html[data-theme='light'] .lg-lvl-err {
+  color: #dc2626;
+}
+
+html[data-theme='light'] .lg-lvl-warn {
+  color: #a16207;
+}
+
+html[data-theme='light'] .lg-lvl-info {
+  color: #0f766e;
+}
+
+html[data-theme='light'] .lg-row-err {
+  background: rgba(220, 38, 38, 0.07);
+}
+
+html[data-theme='light'] .lg-row-warn {
+  background: rgba(202, 138, 4, 0.08);
+}

@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import {
-  Box,
   Cpu,
   FolderOpened,
   List,
@@ -22,6 +21,7 @@ import ProcessPanel from './ProcessPanel.vue'
 import SystemPanel from './SystemPanel.vue'
 import ServicePanel from './ServicePanel.vue'
 import DockerPanel from './DockerPanel.vue'
+import DockerIcon from './DockerIcon.vue'
 import SudoDialog from './SudoDialog.vue'
 
 const props = defineProps<{ tab: Tab }>()
@@ -126,7 +126,7 @@ function spinning(kind: ViewKind): boolean {
           @click="tab.view = 'docker'"
         >
           <el-icon v-if="spinning('docker')" class="spin"><Loading /></el-icon>
-          <el-icon v-else><Box /></el-icon>
+          <el-icon v-else><DockerIcon /></el-icon>
           容器
         </button>
       </div>

@@ -223,6 +223,22 @@ const api: ThShellApi = {
       action: 'start' | 'stop' | 'restart' | 'pause' | 'unpause' | 'kill' | 'remove',
       force?: boolean
     ) => ipcRenderer.invoke('docker:container-action', sessionId, id, action, force),
+    /** 改重启策略：只影响以后的启动行为，不动当前运行状态 */
+    containerRestartPolicy: (
+      sessionId: string,
+      id: string,
+      policy: 'no' | 'always' | 'unless-stopped' | 'on-failure',
+      retries?: number
+    ) => ipcRenderer.invoke('docker:container-restart-policy', sessionId, id, policy, retries),
+    composeOrigin: (sessionId: string, id: string) =>
+      ipcRenderer.invoke('docker:compose-origin', sessionId, id),
+    applyRestart: (
+      sessionId: string,
+      id: string,
+      policy: 'no' | 'always' | 'unless-stopped' | 'on-failure',
+      retries?: number,
+      opts?: { writeConfig?: boolean; recreate?: boolean }
+    ) => ipcRenderer.invoke('docker:apply-restart', sessionId, id, policy, retries, opts),
     containerLogs: (sessionId: string, id: string, tail?: number, since?: string) =>
       ipcRenderer.invoke('docker:container-logs', sessionId, id, tail, since),
     logsFollow: (sessionId: string, ref: string, tail: number) =>

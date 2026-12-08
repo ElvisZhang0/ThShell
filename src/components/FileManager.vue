@@ -501,6 +501,13 @@ async function copyText(text: string, tip: string) {
   }
 }
 
+/** 复制日志全文（当前看到的那 N 行）。大段日志拖选容易漏行，按钮兜底 */
+function copyLogAll() {
+  const text = logDialog.value.content
+  if (!text) return
+  void copyText(text, `已复制 ${logDialog.value.lines} 行`)
+}
+
 /** 右键某个本地文件 → 直接传到当前远程目录，不用再走文件选择框 */
 async function uploadOne(filePath: string) {
   const name = filePath.split(/[\\/]/).pop() ?? 'upload.bin'
@@ -1164,6 +1171,8 @@ const logDialog = ref({
   at: 0
 })
 const logEditor = ref<InstanceType<typeof CodeEditor> | null>(null)
+/** 日志正文外层。Ctrl+A 要精确圈这一块，不能靠全局选择器 —— Docker 面板的日志弹窗也叫 .log-dialog */
+const logWrap = ref<HTMLElement | null>(null)
 /** 自动刷新间隔。3 秒够看"刚打出来的报错"，又不至于把 SFTP 连接刷成洪水 */
 const LOG_AUTO_MS = 3000
 let logTimer = 0
@@ -1182,12 +1191,21 @@ const logMeta = computed(() => {
 /**
  * 滚到底。刚打开时 el-dialog 是懒挂载的（destroy-on-close），可能要好几个 tick
  * 编辑器才出来 —— 光 nextTick 不够，补一帧 rAF 再试，总比"打开停在第 1 行"好。
+ *
+ * 滚完还要按滚动容器核对一次：CodeMirror 的 scrollIntoView 排在它自己 measure 之后，
+ * 内容刚开始换行时 scrollHeight 还在长，经常只滚了一部分甚至没动（冒烟量到 scrollTop=0，
+ * 界面上就是"打开日志停在前面的旧行"）。差得多就直接把容器压到底，下一帧 CM 自己会跟着测量。
  */
 async function scrollLogToEnd(tries = 12) {
   for (let i = 0; i < tries; i += 1) {
     await nextTick()
     if (logEditor.value) {
       logEditor.value.scrollToEnd()
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      const box = logWrap.value?.querySelector<HTMLElement>('.cm-scroller')
+      if (box && box.scrollHeight - box.scrollTop - box.clientHeight > 8) {
+        box.scrollTop = box.scrollHeight
+      }
       return
     }
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
@@ -1442,9 +1460,53 @@ async function download() {
 }
 
 /* ---------------- 键盘 ---------------- */
+/**
+ * 日志弹窗里的全选 / 复制（Ctrl+A、Ctrl+C）。
+ *
+ * 为什么要自己接管：
+ * 1. 只读编辑器是 contenteditable=false，点一下才有焦点，刚打开弹窗时光标多半在窗体外，
+ *    这时按 Ctrl+A 会去圈整个页面（侧栏、页签一起），CodeMirror 自己的 Ctrl+A 根本收不到。
+ * 2. 应用菜单被摘掉了（setApplicationMenu(null)），没有"编辑 → 复制"兜底。
+ * 3. 更糟的是下面 onKey 里 Ctrl+C 被当成"复制文件"了 —— 弹窗开着时文件列表其实看不见，
+ *    不分流的话在日志里按 Ctrl+C 复制出来的是文件路径。和 Docker 日志面板保持一致。
+ *
+ * 返回 true 表示这次按键已被日志区吃掉，onKey 不要再处理。
+ */
+function logKeys(event: KeyboardEvent): boolean {
+  if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return false
+  const key = event.key.toLowerCase()
+  if (key !== 'a' && key !== 'c') return false
+  // 工具条里的下拉框有自己的选择语义，不抢
+  const target = event.target instanceof HTMLElement ? event.target : null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+    return false
+  }
+
+  if (key === 'a') {
+    const el = logWrap.value?.querySelector<HTMLElement>('.cm-content')
+    if (!el) return false
+    event.preventDefault()
+    const range = document.createRange()
+    range.selectNodeContents(el)
+    const sel = window.getSelection()
+    sel?.removeAllRanges()
+    sel?.addRange(range)
+    return true
+  }
+
+  // Ctrl+C：有选区就复制选区文本，没选区就吞掉（此时"复制文件"肯定是误触）
+  const sel = window.getSelection()
+  const text = sel && !sel.isCollapsed ? sel.toString() : ''
+  event.preventDefault()
+  if (text) void copyText(text, '已复制选中日志')
+  return true
+}
+
 function onKey(event: KeyboardEvent) {
   // 只在这一栏可见时响应，否则会抢走终端里的按键
   if (props.tab.view !== 'files') return
+  // 日志弹窗在最上层：全选/复制归它，先分流，别掉进下面的文件操作
+  if (logDialog.value.visible && logKeys(event)) return
   // 路径输入框、重命名弹框里打字时不要触发
   const tag = (event.target as HTMLElement | null)?.tagName
   if (tag === 'INPUT' || tag === 'TEXTAREA') return
@@ -1862,7 +1924,7 @@ onBeforeUnmount(() => {
       destroy-on-close
       :close-on-click-modal="false"
       :show-close="false"
-      :class="['log-dialog', logWin.mode]"
+      :class="['log-dialog', 'log-file', logWin.mode]"
     >
       <template #header>
         <div
@@ -1906,16 +1968,21 @@ onBeforeUnmount(() => {
           刷新
         </el-button>
         <el-checkbox v-model="logDialog.auto" size="small">自动刷新</el-checkbox>
+        <!-- 和 Docker 日志一样给一键全文复制：一两百行挨个拖选太原始 -->
+        <el-button size="small" :icon="CopyDocument" :disabled="!logDialog.content" @click="copyLogAll">
+          复制全部
+        </el-button>
         <span class="log-meta mono">{{ logMeta }}</span>
       </div>
 
-      <div class="editor-wrap log-wrap">
+      <div ref="logWrap" class="editor-wrap log-wrap">
         <div class="editor-pane">
           <CodeEditor
             ref="logEditor"
             :model-value="logDialog.content"
             :filename="logDialog.name"
             :line-numbers="false"
+            mode="log"
             readonly
           />
         </div>
@@ -1923,7 +1990,7 @@ onBeforeUnmount(() => {
 
       <template #footer>
         <div class="edit-foot">
-          <span class="edit-meta mono">日志只读，不提供保存 · Ctrl+F 查找</span>
+          <span class="edit-meta mono">日志只读 · 可拖选复制 · Ctrl+A 全选 · Ctrl+F 查找</span>
           <el-button @click="logDialog.visible = false">关闭</el-button>
         </div>
       </template>
@@ -2660,90 +2727,10 @@ onBeforeUnmount(() => {
   color: var(--danger);
 }
 
-/* ==================== 弹窗的窗口态：最大化 / 最小化 ====================
-   `.el-dialog` 本体、遮罩、`__body` / `__footer` 都是 Element Plus 自己建的
-   （而且 teleport 到 body 上），没有 data-v，所以只能 :global 选。
-   内容区仍是我渲染的，带 data-v，可以照常写普通选择器。 */
-
-/* 最大化：定高 + flex 列，让正文区自己吃掉剩下的高度。
-   不写 `height: calc(100vh - 148px)` 这种算法 —— 头部/底栏一改字号就得重算，
-   而且算多了会把底栏顶出屏幕。 */
-:global(.el-dialog.max) {
-  height: calc(100vh - 18px);
-  display: flex;
-  flex-direction: column;
-  margin-bottom: 0;
-}
-
-:global(.el-dialog.max .el-dialog__body) {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
-/* 路径行和日志工具条不许被压：窗口矮的时候 flex 会先拿它们开刀，
-   结果 select 和按钮只剩半个 */
-:global(.el-dialog.max .edit-path),
-:global(.el-dialog.max .log-bar) {
-  flex: none;
-}
-
-/* 原先定高的几块内容（68vh / 58vh / 62vh）在最大化时改成"占满剩余空间"。
-   注意 :global 必须把**整条选择器**包进去：写成 `:global(.a) .b` 时 Vue 会把
-   `.b` 连同空格一起吞掉，编译出来只剩 `.el-dialog.max{height:auto}`，
-   直接把上面那条定高又改回去了 */
-:global(.el-dialog.max .preview-body),
-:global(.el-dialog.max .editor-wrap) {
-  flex: 1 1 auto;
-  min-height: 0;
-  height: auto;
-}
-
-/* 最小化：整块对话框缩到右下角，正文和底栏只是 display:none —— 组件没卸载，
-   所以编辑器未保存的内容、PDF 已经画好的画布、图片的缩放位置都还在 */
-:global(.el-dialog.min) {
-  position: fixed;
-  right: 14px;
-  bottom: 30px;
-  top: auto;
-  left: auto;
-  margin: 0 !important;
-  width: 320px !important;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
-  cursor: pointer;
-  /* 遮罩被设成 pointer-events:none 后，这里必须自己收回来，否则小条也点不动 */
-  pointer-events: auto;
-  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.36);
-}
-
-/* 遮罩要"透明且不吃点击"：不然收起来之后后面的文件列表点不动，小条等于摆设 */
-:global(.el-overlay:has(.el-dialog.min)) {
-  background: transparent;
-  pointer-events: none;
-}
-
-/* 三个弹窗可以同时被收起，各给一个固定档位 —— 都用 bottom:30px 的话它们会叠成一坨 */
-:global(.log-dialog.min) {
-  bottom: 68px;
-}
-
-:global(.edit-dialog.min) {
-  bottom: 106px;
-}
-
-:global(.el-dialog.min .el-dialog__header) {
-  padding: 0;
-  margin: 0;
-}
-
-:global(.el-dialog.min .el-dialog__body),
-:global(.el-dialog.min .el-dialog__footer) {
-  display: none;
-}
+/* ==================== 弹窗的窗口态 ====================
+   最大化 / 最小化的全局规则（`.el-dialog.max` / `.el-dialog.min`、遮罩、
+   各窗的收起档位）统一放在 src/style.css —— Docker 的日志弹窗也要用同一套，
+   写在组件里就成了隐式依赖。这里只留标题栏收起态这种组件私有的部分。 */
 
 /* 收起时标题栏就是那条小条：只留「哪份文件 + 有没有未保存 + 三颗按钮」。
    右边留 10px：按钮组自己带 -8px 的外探，合起来正好贴着卡片边 2px */

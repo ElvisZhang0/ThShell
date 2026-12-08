@@ -150,7 +150,25 @@ function canToggleBoot(r: ServiceRow): boolean {
 
 function bootHint(r: ServiceRow): string {
   if (acting.value === r.name) return '正在切换…'
-  return bootOn(r) ? '已开机自启，点击改为手动启动' : '当前是手动启动，点击改为开机自启'
+  return bootOn(r) ? '开机会自动启动，关掉后改为手动启动' : '当前手动启动，打开后开机会自动启动'
+}
+
+/**
+ * 不能切换的原因。
+ *
+ * 这几种不是「不支持这个功能」，而是 systemd 压根不给这个单元一个独立的自启开关：
+ * static / indirect 是被人依赖着拉起来的，generated 是运行时生成的，
+ * masked 是被明确屏蔽掉的。直接摆一句「不能设」会让人以为程序没做完，
+ * 所以说明白它到底由谁决定。
+ */
+function bootWhy(r: ServiceRow): string {
+  const v = r.enabled || ''
+  if (v.startsWith('masked')) return '已被屏蔽（停用），要恢复需先解除屏蔽'
+  if (v === 'generated') return '系统自动生成的服务，没有独立的自启开关'
+  if (v === 'static' || v === 'indirect') {
+    return '由系统或其他服务按需拉起，没有独立的自启开关'
+  }
+  return '没有读到开机自启状态'
 }
 
 /**
@@ -158,9 +176,9 @@ function bootHint(r: ServiceRow): string {
  * disable 不会停掉正在跑的服务，enable 也不会立刻把它拉起来 —— 提示里要说清，
  * 否则用户会以为点了「设为自启」服务就该在跑了。
  */
-async function toggleBoot(r: ServiceRow) {
+async function toggleBoot(r: ServiceRow): Promise<boolean> {
   const sid = props.tab.sessionId
-  if (!sid || acting.value) return
+  if (!sid || acting.value) return false
   const on = bootOn(r)
   try {
     await ElMessageBox.confirm(
@@ -175,7 +193,8 @@ async function toggleBoot(r: ServiceRow) {
       }
     )
   } catch {
-    return
+    // 取消确认：返回 false，开关原地回弹，不能摆出「已经改了」的样子
+    return false
   }
 
   acting.value = r.name
@@ -183,9 +202,12 @@ async function toggleBoot(r: ServiceRow) {
     ElMessage.success(await window.api.services.action(sid, r.name, on ? 'disable' : 'enable'))
     await new Promise((res) => setTimeout(res, 400))
     await load(true)
+    return true
   } catch (err) {
     ElMessage.error(cleanError(err))
+    // 失败后也重读一次：单元可能已经被别处改过，界面要跟真实状态对齐
     await load(true)
+    return false
   } finally {
     acting.value = ''
   }
@@ -338,7 +360,7 @@ const stamp = computed(() =>
         <div class="thead">
           <span class="c-name">服务</span>
           <span class="c-state">状态</span>
-          <span class="c-boot">开机</span>
+          <span class="c-boot">开机自启</span>
           <span class="c-desc">说明</span>
           <!-- 写「操作」而不是留空：按钮悬停才出现，表头不留字就没任何线索 -->
           <span class="c-act">操作</span>
@@ -352,21 +374,31 @@ const stamp = computed(() =>
               <span class="sub mono truncate">{{ stateOf(r).sub }}</span>
             </span>
             <span class="c-boot">
-              <!-- 能互相切换的只有 enabled / disabled，直接做成可点的胶囊；
-                   其余状态（static / masked …）保持纯文本，点了也只会报错 -->
-              <el-tooltip v-if="canToggleBoot(r)" :content="bootHint(r)" placement="top" :show-after="400">
-                <button
-                  class="boot boot-btn"
-                  :class="[enabledTone(r), { busy: acting === r.name }]"
-                  :disabled="!!acting"
-                  @click="toggleBoot(r)"
-                >
-                  {{ enabledText(r) }}
-                </button>
+              <!-- 能互相切换的只有 enabled / disabled，做成开关：
+                   开关的语义是「开机自启 开/关」，比一个文字胶囊直观，
+                   也不会让人把状态标签误当成不可点的文字。
+                   before-change 里跑确认框和远端命令，取消/失败就返回 false 让开关回弹 ——
+                   不能先翻过去再报错，那样界面会短暂说谎。 -->
+              <el-tooltip
+                v-if="canToggleBoot(r)"
+                :content="bootHint(r)"
+                placement="top"
+                :show-after="400"
+              >
+                <el-switch
+                  :model-value="bootOn(r)"
+                  size="small"
+                  :loading="acting === r.name"
+                  :disabled="!!acting && acting !== r.name"
+                  :before-change="() => toggleBoot(r)"
+                  :aria-label="`${r.name} 开机自启`"
+                />
               </el-tooltip>
-              <span v-else class="boot" :class="enabledTone(r)" :title="r.enabled || '—'">
-                {{ enabledText(r) }}
-              </span>
+              <!-- 其余状态（static / masked / generated …）没有独立的自启开关，
+                   保持标签形态，悬停说明为什么不能切 -->
+              <el-tooltip v-else :content="bootWhy(r)" placement="top" :show-after="400">
+                <span class="boot" :class="enabledTone(r)">{{ enabledText(r) }}</span>
+              </el-tooltip>
             </span>
             <span class="c-desc truncate" :title="r.description">{{ r.description || '—' }}</span>
             <span class="c-act">
@@ -641,7 +673,18 @@ const stamp = computed(() =>
 }
 
 .c-boot {
+  display: flex;
+  align-items: center;
   min-width: 0;
+}
+
+/* 开关比默认再矮 2px：行高只有 28px，默认小号开关（20px）上下会顶到分隔线 */
+.c-boot :deep(.el-switch) {
+  height: 18px;
+}
+
+.c-boot :deep(.el-switch__core) {
+  min-width: 30px;
 }
 
 .boot {
@@ -664,35 +707,8 @@ const stamp = computed(() =>
   background: color-mix(in srgb, var(--warning) 14%, transparent);
 }
 
-/* 可点的胶囊：常驻一道很淡的边框，和「被依赖 / 已屏蔽 / —」这些纯状态文字分开 ——
- * 只在 hover 才描边的话，用户永远不知道这一格能点 */
-.boot-btn {
-  border: 1px solid color-mix(in srgb, var(--border-soft) 85%, transparent);
-  cursor: pointer;
-  font-family: inherit;
-  transition: border-color 0.12s, background 0.12s, opacity 0.12s;
-}
-
-.boot-btn:hover:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-
-.boot-btn:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
-
-/* 切换中：呼吸而不是转圈，胶囊宽度只有两三个字，转圈会把它撑开 */
-.boot-btn.busy {
-  animation: bootPulse 1s ease-in-out infinite;
-}
-
-@keyframes bootPulse {
-  50% {
-    opacity: 0.35;
-  }
-}
+/* 只有「被依赖 / 已屏蔽 / 未加载」这些没有独立自启开关的状态才走标签形态，
+   它们是纯说明，不做成可点的样子 */
 
 .c-desc {
   min-width: 0;
