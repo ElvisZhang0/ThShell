@@ -108,7 +108,9 @@ async function apply() {
   <el-dialog v-model="visible" title="修改 Docker 数据目录" width="570px" class="dataroot-dialog">
     <div class="dr-head">
       <span class="k">当前数据目录</span>
-      <span class="v mono truncate" :title="currentRoot">{{ currentRoot || '—' }}</span>
+      <el-tooltip :content="currentRoot" placement="top" :show-after="400">
+        <span class="v mono truncate">{{ currentRoot || '—' }}</span>
+      </el-tooltip>
     </div>
 
     <div class="dr-field">

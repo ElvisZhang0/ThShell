@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { AppInfo } from '../../electron/types'
+import type { AppInfo, BundledInventory } from '../../electron/types'
 import LogoMark from './LogoMark.vue'
 
 const props = defineProps<{ modelValue: boolean }>()
@@ -12,6 +12,7 @@ const visible = computed({
 })
 
 const info = ref<AppInfo | null>(null)
+const bundled = ref<BundledInventory | null>(null)
 
 const PLATFORM_TEXT: Record<string, string> = {
   win32: 'Windows',
@@ -32,16 +33,22 @@ watch(
   async (open) => {
     if (!open) return
     try {
-      info.value = await window.api.app.info()
+      const [appInfo, inventory] = await Promise.all([
+        window.api.app.info(),
+        window.api.version.inventory()
+      ])
+      info.value = appInfo
+      bundled.value = inventory
     } catch {
       info.value = null
+      bundled.value = null
     }
   }
 )
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="关于 ThShell" width="440px">
+  <el-dialog v-model="visible" title="关于 ThShell" width="480px" class="about-dialog">
     <div class="about">
       <div class="head">
         <div class="logo"><LogoMark /></div>
@@ -72,6 +79,24 @@ watch(
           <span class="v mono">{{ platformText }}</span>
         </div>
       </div>
+
+      <template v-if="bundled?.groups.length">
+        <div class="section-title">内置组件版本</div>
+        <div class="bundled">
+          <div v-for="g in bundled.groups" :key="g.label" class="bundle-group">
+            <div class="bundle-label">{{ g.label }}</div>
+            <div
+              v-for="it in g.items"
+              :key="it.name"
+              class="bundle-row"
+            >
+              <span class="bn">{{ it.name }}</span>
+              <span class="bv mono">{{ it.version }}</span>
+            </div>
+          </div>
+        </div>
+        <p class="note">{{ bundled.note }}</p>
+      </template>
 
       <p class="note">
         会话、密钥与密码全部留在本机，除你配置的服务器外不连接任何第三方服务。
@@ -154,6 +179,59 @@ watch(
 }
 
 .v {
+  color: var(--text-1);
+}
+
+.section-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  padding-bottom: 2px;
+}
+
+.bundled {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg-panel-2);
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.bundle-group + .bundle-group {
+  border-top: 1px solid var(--border);
+}
+
+.bundle-label {
+  padding: 5px 12px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+  background: var(--bg-soft);
+}
+
+.bundle-row {
+  display: flex;
+  align-items: center;
+  padding: 4px 12px;
+  font-size: 11.5px;
+}
+
+.bundle-row + .bundle-row {
+  border-top: 1px solid var(--border-soft);
+}
+
+.bn {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-2);
+}
+
+.bv {
+  flex: none;
   color: var(--text-1);
 }
 

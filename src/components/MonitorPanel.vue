@@ -252,7 +252,7 @@ function severity(pct: number): string {
     <div v-else class="waiting">
       <div class="spinner" />
       <p>正在采集服务器指标…</p>
-      <p class="hint">若长时间无数据，可能是该主机不是 Linux，或未开放 /proc 读取</p>
+      <p class="hint">若长时间无数据，可能是该主机不是 Linux，或系统未开放指标读取</p>
     </div>
   </div>
 </template>

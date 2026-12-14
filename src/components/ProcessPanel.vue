@@ -404,7 +404,9 @@ async function kill(row: ProcRow, force: boolean) {
       <div class="tbody">
         <div v-for="r in shown" :key="r.pid" class="row" :class="{ run: r.state === 'R' }">
           <span class="c-pid mono">{{ r.pid }}</span>
-          <span class="c-user truncate" :title="r.user">{{ r.user }}</span>
+          <el-tooltip :content="r.user" placement="top" :show-after="400">
+            <span class="c-user truncate">{{ r.user }}</span>
+          </el-tooltip>
           <span class="c-num mono cell-bar">
             <i class="bar" :class="heat(r.cpu)" :style="{ width: barWidth(r.cpu) }" />
             <b>{{ r.cpu.toFixed(1) }}</b>
@@ -414,10 +416,14 @@ async function kill(row: ProcRow, force: boolean) {
             <b>{{ r.mem.toFixed(1) }}</b>
           </span>
           <span class="c-rss mono">{{ toSize(r.rss) }}</span>
-          <span class="c-state mono" :class="'s-' + r.state" :title="stateTip[r.state] || r.state">
+          <el-tooltip :content="stateTip[r.state] || r.state" placement="top" :show-after="400">
+            <span class="c-state mono" :class="'s-' + r.state">
             {{ r.state }}
-          </span>
-          <span class="c-cmd mono truncate" :title="r.cmd">{{ r.cmd }}</span>
+            </span>
+          </el-tooltip>
+          <el-tooltip :content="r.cmd" placement="top" :show-after="400">
+            <span class="c-cmd mono truncate">{{ r.cmd }}</span>
+          </el-tooltip>
           <span class="c-act">
             <el-tooltip content="结束进程（SIGTERM，给它收尾的机会）" placement="top" :show-after="400">
               <button class="act" @click="kill(r, false)">结束</button>

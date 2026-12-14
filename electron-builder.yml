@@ -21,7 +21,7 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - resources/**/*
-  # Docker 离线安装包约 300MB：放 asar 里会撑大主包、拖慢每次启动，走 extraResources 原样放外面
+  # Docker 离线二进制放 asar 里会撑大主包、拖慢每次启动，走 extraResources 原样放外面
   - '!resources/docker-bin/**'
   # cpu-features 是可选的加密加速绑定，没编译出来 ssh2 会回退纯 JS，不必塞进包
   - '!**/node_modules/cpu-features/**'
@@ -30,11 +30,15 @@ files:
 
 # 内置 Docker/Compose 离线包：原样放到 resources/docker-bin，不进 asar。
 # 路径解析见 electron/modules/docker-installer.ts 的 bundledBinDir()。
+# 整目录原样复制，所以必须把下载中途留下的 .part 挡掉：
+# fetch 脚本下完会把 .part rename 成正式文件，失败的会留在原地（GitHub 直连被掐断很常见），
+# 漏在包里就是几十 MB 的垃圾，用户还看不出它是干嘛的。
 extraResources:
   - from: resources/docker-bin
     to: docker-bin
     filter:
       - '**/*'
+      - '!**/*.part'
 
 # 原生模块的 .node / .dll 必须留在 asar 外面，asar 里的动态库 dlopen 不了。
 # node-pty 尤其要注意：除了 pty.node，Windows 上还要 conpty.dll、OpenConsole.exe、

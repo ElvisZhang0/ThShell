@@ -334,7 +334,9 @@ onBeforeUnmount(() => {
   <div class="pdf">
     <div class="pdf-bar">
       <el-icon v-if="loading" class="is-loading"><Loading /></el-icon>
-      <span class="pdf-name mono truncate" :title="filename">{{ filename }}</span>
+      <el-tooltip :content="filename" placement="top" :show-after="400">
+        <span class="pdf-name mono truncate">{{ filename }}</span>
+      </el-tooltip>
       <span class="pdf-pages mono">{{ pageCount ? `${pageCount} 页` : '' }}</span>
       <span class="pdf-gap" />
       <el-tooltip content="缩小" placement="bottom" :show-after="400">

@@ -141,17 +141,16 @@ function fmtBytes(bytes: number): string {
       <div class="cp-row files">
         <span class="k">配置文件</span>
         <div class="v">
-          <div
-            v-for="f in files"
-            :key="f"
-            class="cp-file mono"
-            :class="{ miss: missingSet.has(f) }"
-            :title="missingSet.has(f) ? f + '（服务器上不存在）' : f"
-          >
-            <el-icon><Files /></el-icon>
-            <span class="truncate">{{ f }}</span>
-            <span v-if="missingSet.has(f)" class="cp-tag">不存在</span>
-          </div>
+          <el-tooltip :content="missingSet.has(f) ? f + '（服务器上不存在）' : f" v-for="f in files" :key="f" placement="top" :show-after="400">
+            <div
+              class="cp-file mono"
+              :class="{ miss: missingSet.has(f) }"
+            >
+              <el-icon><Files /></el-icon>
+              <span class="truncate">{{ f }}</span>
+              <span v-if="missingSet.has(f)" class="cp-tag">不存在</span>
+            </div>
+          </el-tooltip>
           <div v-if="!files.length" class="cp-dim">没有读到配置文件路径</div>
         </div>
       </div>
@@ -190,9 +189,8 @@ function fmtBytes(bytes: number): string {
 
     <div class="cp-hint">
       <template v-if="includeImages">
-        <b>下载的文件会比镜像总和小</b>：数据库类镜像几乎压不动，静态资源多的能压到四分之一左右。
-        导出期间服务器会临时占用约 {{ sizeText }} 的空间，完成后自动清理；磁盘空间不够时会自动
-        换成不占额外空间的方式继续，这时进度条只显示滚动动画。
+        下载的文件通常小于镜像总量；导出期间服务器会临时占用约 {{ sizeText }} 的空间，完成后自动释放。
+        磁盘空间紧张时也能完成导出，只是进度条只显示进行中，不显示百分比。
       </template>
       <template v-else>
         导出 compose 文件与同目录 .env，附一份启动脚本；

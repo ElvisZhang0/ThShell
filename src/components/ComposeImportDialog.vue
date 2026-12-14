@@ -116,7 +116,9 @@ async function run() {
   >
     <div class="ci-file">
       <el-icon class="ci-ic"><Upload /></el-icon>
-      <span class="ci-name mono truncate" :title="localPath">{{ fileName }}</span>
+      <el-tooltip :content="localPath" placement="top" :show-after="400">
+        <span class="ci-name mono truncate">{{ fileName }}</span>
+      </el-tooltip>
       <span class="ci-tag">.tar.gz</span>
     </div>
 

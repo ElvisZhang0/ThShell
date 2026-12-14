@@ -330,11 +330,9 @@ onBeforeUnmount(() => {
 
     <div v-if="open" ref="listEl" class="dock-list" :class="{ manual }" :style="{ '--dock-h': height + 'px' }">
       <!-- 进行中：进度 + 源 → 目标 -->
+      <el-tooltip :content="item.error || `${item.from} → ${item.to}`" v-for="item in active" :key="item.transferId" placement="top" :show-after="400">
       <div
-        v-for="item in active"
-        :key="item.transferId"
         class="row live"
-        :title="item.error || `${item.from} → ${item.to}`"
       >
         <span class="badge" :class="item.direction">
           <el-icon>
@@ -409,14 +407,12 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-
+      </el-tooltip>
       <!-- 已结束的记录 -->
+      <el-tooltip :content="recordTitle(rec)" v-for="rec in history" :key="rec.id" placement="top" :show-after="400">
       <div
-        v-for="rec in history"
-        :key="rec.id"
         class="row done"
         :class="{ failed: !!rec.error, canceled: !!rec.canceled && !rec.error }"
-        :title="recordTitle(rec)"
         @contextmenu.prevent="openRowMenu($event, rec)"
       >
         <span class="badge" :class="rec.direction">
@@ -444,6 +440,7 @@ onBeforeUnmount(() => {
           <div v-if="rec.error" class="err">{{ rec.error }}</div>
         </div>
       </div>
+      </el-tooltip>
 
       <div v-if="!active.length && !history.length" class="empty">
         还没有上传 / 下载记录

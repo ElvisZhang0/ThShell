@@ -147,7 +147,7 @@ async function save() {
       </div>
       <div class="field">
         <div class="hint">
-          更新源已内置（GitHub Releases + 国内加速通道并发探路，谁通走谁），不需要配置。
+          更新源已内置，不需要配置。
           内网部署要换成自己的静态目录时，改配置文件里的 <code class="mono">updateFeed</code>。
         </div>
       </div>

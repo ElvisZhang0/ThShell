@@ -119,9 +119,11 @@ onBeforeUnmount(() => resizeObserver?.disconnect())
   <div class="img">
     <div class="img-bar">
       <el-icon v-if="loading" class="is-loading"><Loading /></el-icon>
-      <span class="img-name mono truncate" :title="`${filename}（${formatSize(size, false)}）`">
+      <el-tooltip :content="`${filename}（${formatSize(size, false)}）`" placement="top" :show-after="400">
+        <span class="img-name mono truncate">
         {{ filename }}
-      </span>
+        </span>
+      </el-tooltip>
       <span class="img-dim mono">
         {{ natural.w ? `${natural.w} × ${natural.h}` : '' }}
       </span>

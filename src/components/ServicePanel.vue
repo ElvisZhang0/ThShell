@@ -367,7 +367,9 @@ const stamp = computed(() =>
         </div>
         <div class="tbody">
           <div v-for="r in shown" :key="r.name" class="row" :class="{ failed: r.active === 'failed' }">
-            <span class="c-name mono truncate" :title="r.name">{{ r.name }}</span>
+            <el-tooltip :content="r.name" placement="top" :show-after="400">
+              <span class="c-name mono truncate">{{ r.name }}</span>
+            </el-tooltip>
             <span class="c-state">
               <i class="dot" :class="stateOf(r).tone" />
               <span class="st" :class="stateOf(r).tone">{{ stateOf(r).text }}</span>
@@ -400,7 +402,9 @@ const stamp = computed(() =>
                 <span class="boot" :class="enabledTone(r)">{{ enabledText(r) }}</span>
               </el-tooltip>
             </span>
-            <span class="c-desc truncate" :title="r.description">{{ r.description || '—' }}</span>
+            <el-tooltip :content="r.description" placement="top" :show-after="400">
+              <span class="c-desc truncate">{{ r.description || '—' }}</span>
+            </el-tooltip>
             <span class="c-act">
               <span v-if="acting === r.name" class="mini-spin" />
               <template v-else>

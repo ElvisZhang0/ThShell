@@ -62,7 +62,7 @@ const SHORTCUTS: Array<[string, string]> = [
         </p>
         <p>
           进行中的任务每行右侧有<strong>暂停 / 继续</strong>和<strong>取消</strong>两个按钮：暂停只是让数据停下，
-          连接和句柄都还在，点继续从原处接着走；取消才算放弃。
+          连接和进度都还在，点继续从原处接着走；取消才算放弃。
           大文件支持<strong>断点续传</strong> —— 传输中的半成品叫 <code>xxx.part</code>，
           中断之后再来一次会自动从它的末尾接着传，不用重头开始。
         </p>

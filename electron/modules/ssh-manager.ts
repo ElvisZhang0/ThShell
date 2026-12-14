@@ -4,6 +4,7 @@ import type { Socket } from 'node:net'
 import { StringDecoder } from 'node:string_decoder'
 import { randomUUID } from 'node:crypto'
 import type { ExecResult, RemoteIdentity, Socks5Proxy, ServerConfig, SessionState } from '../types'
+import { InstallCanceled } from './install-cancel'
 
 interface Session {
   id: string
@@ -289,10 +290,16 @@ export class SshManager {
     shell?.setWindow(rows, cols, 0, 0)
   }
 
-  async exec(sessionId: string, command: string): Promise<ExecResult> {
+  /**
+   * signal 中止时立刻掐断当前 exec 通道；用于「取消安装」这类长任务。
+   * 命令可能已经在远端跑起来（curl 下载是分钟级），只靠安装器在
+   * 两条命令之间检查标记是不够的 —— 必须能中断正在跑的那一条。
+   */
+  async exec(sessionId: string, command: string, signal?: AbortSignal): Promise<ExecResult> {
     const session = this.sessions.get(sessionId)
     if (!session) throw new Error('会话已断开')
-    const first = await this.rawExec(session, shWrap(command))
+    if (signal?.aborted) throw new InstallCanceled()
+    const first = await this.rawExec(session, shWrap(command), undefined, signal)
 
     /**
      * 免密 sudo 不通、但用户在本会话里授权过 sudo 密码时，自动带密码重试一次。
@@ -307,29 +314,86 @@ export class SshManager {
     if (!NEED_PW.test(text)) return first
     const retry = withPassword(command)
     if (retry === command) return first
-    return this.rawExec(session, shWrap(retry), `${pw}\n`)
+    return this.rawExec(session, shWrap(retry), `${pw}\n`, signal)
   }
 
-  /** 单次 exec，可选把一段文本写进 stdin（sudo 密码、docker login 都用得上） */
-  private rawExec(session: Session, command: string, input?: string): Promise<ExecResult> {
+  /**
+   * 流式 exec：每收到一段输出就回调，用于把 curl 的下载进度实时推到界面。
+   * 和 exec 的区别只在「边收边发」——不在结束时聚合，调用方自己攒日志。
+   * 同样支持中断信号，取消安装时能和普通 exec 一起掐断。
+   */
+  async execStream(
+    sessionId: string,
+    command: string,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal
+  ): Promise<ExecResult> {
+    const session = this.sessions.get(sessionId)
+    if (!session) throw new Error('会话已断开')
+    if (signal?.aborted) throw new InstallCanceled()
+    return this.rawExec(session, shWrap(command), undefined, signal, onChunk)
+  }
+
+  /** 单次 exec，可选把一段文本写进 stdin（sudo 密码、docker login 都用得上），可选中断信号 */
+  private rawExec(
+    session: Session,
+    command: string,
+    input?: string,
+    signal?: AbortSignal,
+    onChunk?: (chunk: string) => void
+  ): Promise<ExecResult> {
     return new Promise<ExecResult>((resolve, reject) => {
+      if (signal?.aborted) return reject(new InstallCanceled())
       session.client.exec(command, (err, stream) => {
         if (err) return reject(err)
+        // abort 可能发生在 exec 通道还没建好时，那时 onAbort 还没挂上
+        if (signal?.aborted) {
+          stream.close()
+          return reject(new InstallCanceled())
+        }
         const outDecoder = new StringDecoder('utf8')
         const errDecoder = new StringDecoder('utf8')
         let stdout = ''
         let stderr = ''
         let code = 0
+        let canceled = false
+        let abortTimer: ReturnType<typeof setTimeout> | undefined
+        const done = () => {
+          if (abortTimer) clearTimeout(abortTimer)
+          signal?.removeEventListener('abort', onAbort)
+        }
+        const finishCancel = () => {
+          done()
+          reject(new InstallCanceled())
+        }
+        const onAbort = () => {
+          if (canceled) return
+          canceled = true
+          // close() 会让 close 事件照常触发；signal('INT') 对 exec 通道不可靠，
+          // 直接关通道最干脆。远端进程可能还在跑，但安装器随后会下发回滚命令清场。
+          stream.close()
+          // ssh2 的 close 要等对端回 CLOSE；curl 卡在慢速网络时这一下可能迟迟不来。
+          // 给个兜底时限，否则界面会一直挂在「正在取消」，其实中断指令早就发出去了。
+          abortTimer = setTimeout(finishCancel, 1500)
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
         stream.on('data', (chunk: Buffer) => {
-          stdout += outDecoder.write(chunk)
+          const text = outDecoder.write(chunk)
+          stdout += text
+          onChunk?.(text)
         })
         stream.stderr.on('data', (chunk: Buffer) => {
-          stderr += errDecoder.write(chunk)
+          const text = errDecoder.write(chunk)
+          stderr += text
+          // curl -# 的进度条走 stderr，别漏掉
+          onChunk?.(text)
         })
         stream.on('exit', (exitCode: number) => {
           code = exitCode ?? 0
         })
         stream.on('close', () => {
+          if (canceled) return finishCancel()
+          done()
           stdout += outDecoder.end()
           stderr += errDecoder.end()
           resolve({ code, stdout, stderr })

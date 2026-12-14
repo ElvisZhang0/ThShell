@@ -127,7 +127,7 @@ function spinning(kind: ViewKind): boolean {
         >
           <el-icon v-if="spinning('docker')" class="spin"><Loading /></el-icon>
           <el-icon v-else><DockerIcon /></el-icon>
-          容器
+          Docker
         </button>
       </div>
 

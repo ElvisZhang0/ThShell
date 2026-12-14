@@ -398,6 +398,8 @@ export interface MountRequest {
 export interface ConfigResult {
   ok: boolean
   log: string
+  /** 用户主动取消（区别于安装失败）；界面据此显示「已取消」而不是「失败」 */
+  canceled?: boolean
 }
 
 export type NetBackend = 'nmcli' | 'ifcfg' | 'netplan' | 'none'
@@ -977,6 +979,9 @@ export interface DockerDataRootStep {
   message: string
 }
 
+/** Docker 安装来源：离线内置包 / 官方站 / 三个国内镜像站 */
+export type DockerInstallSource = 'bundled' | 'official' | 'tuna' | 'ustc' | 'aliyun'
+
 /** 一键安装 Docker 前的只读预检结果 */
 export interface DockerInstallProbe {
   /** 目标架构，决定用哪套内置包 */
@@ -1001,8 +1006,6 @@ export interface DockerInstallProbe {
   installedActive: boolean
   /** 旧引擎是否设了开机自启 */
   installedEnabled: boolean
-  /** 旧版本比内置版本高：覆盖等于降级，Docker 官方不支持 */
-  installedNewer: boolean
   /** 内置的 Docker 版本，给界面显示"装哪个"；各架构可能不同 */
   bundledVersion: string
   /** 内置的 Compose 版本；该架构没有 Compose 包时为空串 */
@@ -1022,11 +1025,29 @@ export interface DockerInstallProbe {
   warnings: string[]
 }
 
+/** 从目标机查到的「当前来源最新版本」 */
+export interface DockerLatestVersionResult {
+  /** 最新可下载版本号；空串表示这个来源查不到 */
+  version: string
+  /** 目标机架构 */
+  arch: string
+  /** 查询用的目录地址，失败时给界面解释 */
+  url: string
+  /** 查不到时的原因 */
+  reason: string
+}
+
 /** 安装过程的逐步骤回执 */
 export interface DockerInstallStep {
   sessionId: string
   step: string
   message: string
+  /** 进度百分比；上传/下载步骤回传，其他步骤不带 */
+  percent?: number
+  /** 传输项标识（tgz / compose 等）；同一文件的进度更新归到同一行 */
+  fileKey?: string
+  /** 已传 / 总字节。大文件光看百分比不够，行尾要能写出「28 / 64 MB」 */
+  bytes?: { sent: number; total: number }
 }
 
 export interface DockerNetwork {
@@ -1172,12 +1193,53 @@ export interface RemoteIdList {
   groups: string[]
 }
 
+
+/** 版本目录相关类型（安装对话框展示内置版本 vs 最新版本，只查不用） */
+export type VersionComponent = 'docker'
+export type VersionOrigin = 'official' | 'mirror' | 'bundled' | 'unavailable'
+export interface ComponentVersion {
+  key: VersionComponent
+  bundled: string
+  latest: string
+  origin: VersionOrigin
+  note: string
+}
+export interface VersionCatalog {
+  checkedAt: number
+  items: ComponentVersion[]
+}
+
+/** 「关于」弹窗用：内置组件版本，一项 = 名字 + 版本 */
+export interface BundledVersionItem {
+  name: string
+  version: string
+}
+/** 一组内置组件版本，如 Docker Engine / Docker Compose */
+export interface BundledVersionGroup {
+  label: string
+  items: BundledVersionItem[]
+}
+/** 随安装包内置的全部组件版本，全部读 manifest，不写死 */
+export interface BundledInventory {
+  groups: BundledVersionGroup[]
+  note: string
+}
+
+
 export interface ThShellApi {
+  /** 取消指定会话正在进行的安装；返回是否真的取消了一个进行中的安装 */
+  installCancel: (sessionId: string) => Promise<boolean>
   config: {
     load: () => Promise<AppConfig>
     save: (config: AppConfig) => Promise<void>
     exportConfig: () => Promise<string | null>
     importConfig: () => Promise<AppConfig | null>
+  }
+  /** 版本目录：内置版本 + 能查到的最新版本（只查不用，供安装对话框展示） */
+  version: {
+    catalog: (force?: boolean) => Promise<VersionCatalog>
+    /** 「关于」弹窗：内置 Docker 组件版本 */
+    inventory: () => Promise<BundledInventory>
   }
   /** 原生窗口主题（Windows 标题栏颜色）：跟随应用内主题切换 */
   theme: {
@@ -1367,9 +1429,16 @@ export interface ThShellApi {
     ) => Promise<ConfigResult>
     onRegistryConfigStep: (cb: (payload: DockerRegistryConfigStep) => void) => () => void
     /** 只读预检：内核/架构/权限/空间/是否已装，返回能否安装 */
-    installProbe: (sessionId: string) => Promise<DockerInstallProbe>
+    installProbe: (sessionId: string, source?: DockerInstallSource) => Promise<DockerInstallProbe>
+    /** 在目标机上查当前下载来源目录里最新可下载的 Docker 版本 */
+    latestVersion: (sessionId: string, source?: DockerInstallSource) => Promise<DockerLatestVersionResult>
     /** 安装；已装旧版时必须显式传 allowReplace=true 才覆盖 */
-    installDocker: (sessionId: string, allowReplace?: boolean) => Promise<ConfigResult>
+    installDocker: (
+      sessionId: string,
+      allowReplace?: boolean,
+      source?: DockerInstallSource,
+      version?: string
+    ) => Promise<ConfigResult>
     onInstallStep: (cb: (payload: DockerInstallStep) => void) => () => void
     containers: (sessionId: string) => Promise<DockerContainer[]>
     containerAction: (

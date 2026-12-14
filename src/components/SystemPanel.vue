@@ -696,9 +696,11 @@ async function doApplyNet(): Promise<void> {
                 <span class="um-fs mono" :class="{ plain: !d.fstype }">
                   {{ d.isSwap ? 'swap' : d.fstype || '未格式化' }}
                 </span>
-                <span class="um-note truncate" :title="d.label || d.model">
+                <el-tooltip :content="d.label || d.model" placement="top" :show-after="400">
+                  <span class="um-note truncate">
                   {{ d.label || d.model || (d.type === 'lvm' ? 'LVM 逻辑卷' : '—') }}
-                </span>
+                  </span>
+                </el-tooltip>
                 <span class="um-act">
                   <span v-if="d.isSwap" class="um-tag">swap 不能挂目录</span>
                   <span v-else-if="!d.fstype" class="um-tag">先格式化</span>

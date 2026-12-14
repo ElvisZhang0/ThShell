@@ -13,11 +13,13 @@ import type { MenuItemConstructorOptions } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
 import zlib from 'node:zlib'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import os from 'node:os'
 import { ConfigStore } from './modules/config-store'
 import { readComposeServiceState, writeComposeRestart } from './modules/compose-restart'
 import { shWrap, SshManager, withPassword } from './modules/ssh-manager'
+import { InstallController, InstallCanceled, isInstallCanceled, type StreamExecFn } from './modules/install-cancel'
+import { makeDownloadReporter, settleDownloads, uploadPercent, withProgress } from './modules/download-progress'
 import { LocalShellManager } from './modules/local-shell'
 import { clearMetricsState, collectMetrics } from './modules/metrics'
 import { clearProcState, collectProcesses, killProcess } from './modules/procs'
@@ -29,6 +31,7 @@ import {
   serviceAction,
   serviceLogs
 } from './modules/services'
+import { bundledInventory, loadVersionCatalog } from './modules/version-catalog'
 import { collectSystemInfo, parseFirewall } from './modules/sysinfo'
 import { applyNetConfig, listUnmountedDisks, mountDisk, readNetConfig } from './modules/syscfg'
 import {
@@ -79,10 +82,14 @@ import {
   bundledBinDir,
   bundledDockerVersion,
   bundleArchDir,
+  downloadUrls,
   installDocker,
+  latestVersionFromSource,
   normalizeArch,
   normalizeDaemonHosts,
+  normalizeInstallVersion,
   probeInstall,
+  sourceLabel,
   serviceDefine,
   serviceStart,
   serviceStop
@@ -152,6 +159,7 @@ import { DEFAULT_UPDATE_FEEDS } from './types'
 import type {
   AppInfo,
   DockerDataRootRequest,
+  DockerInstallSource,
   FileEntry,
   MountRequest,
   NetConfigApply,
@@ -178,6 +186,27 @@ let lastContextMenu: Menu | null = null
  * 放在模块顶层：ssh:disconnect 清理、Docker IPC 注册、docker 冒烟断言三处都要访问。
  */
 const dockerLogStreams = new Map<string, { sessionId: string; stop: () => void }>()
+
+/**
+ * 正在进行的安装（Docker）按 session 登记控制器。
+ * 取消 IPC 拿到它 abort 当前 exec；安装器收到取消后调 release() 换通道跑回滚。
+ * 同一 session 同时只会有一个安装对话框，直接用 sessionId 做 key。
+ */
+const installControllers = new Map<string, InstallController>()
+function beginInstall(sessionId: string): InstallController {
+  // 上一个没清掉（界面崩了/异常退出）就先取消掉，避免旧通道串进新安装
+  installControllers.get(sessionId)?.cancel()
+  const ctl = new InstallController()
+  installControllers.set(sessionId, ctl)
+  return ctl
+}
+function endInstall(sessionId: string, ctl: InstallController): void {
+  if (installControllers.get(sessionId) === ctl) installControllers.delete(sessionId)
+}
+/** 给安装器注入的流式执行：带当前 signal，取消时和 exec 一起掐断 */
+function streamExecFor(sessionId: string, ctl: InstallController): StreamExecFn {
+  return (command, onChunk) => ssh.execStream(sessionId, command, onChunk, ctl.signal)
+}
 /** SSH 会话断开时把它的日志流一并清掉（通道挂在 client 上，client 死了流也死了，但 Map 里会留尸体） */
 function clearDockerLogStreams(sessionId: string): void {
   for (const [streamId, s] of dockerLogStreams) {
@@ -890,7 +919,7 @@ function createWindow(): void {
         await wait(500)
 
         // 12~13. 概览：Compose 项目（行内启停/拉取/导出 + 展开服务）
-        await seg('容器')
+        await seg('Docker')
         await wait(2400)
         await js(
           `[...document.querySelectorAll('.dk-sub .seg-btn')].find((b) => b.textContent.includes('概览'))?.click()`
@@ -1033,7 +1062,7 @@ function createWindow(): void {
           await new Promise((r) => setTimeout(r, 120_000))
           return { ok: true, project: 'landrevive-model', containers: 2, dir: '/opt/landrevive-model' }
         })
-        await seg('容器')
+        await seg('Docker')
         await wait(1800)
         await js(
           `[...document.querySelectorAll('.dk-sub .seg-btn')].find((b) => b.textContent.includes('概览'))?.click()`
@@ -1097,7 +1126,7 @@ function createWindow(): void {
       }
 
       /**
-       * docker 模式：连第一台服务器 → 等「容器」页签出现（说明 probe 命中）→
+       * docker 模式：连第一台服务器 → 等「Docker」页签出现（说明 probe 命中）→
        * 截图容器/镜像/概览/日志/详情，并把行数打到控制台当断言。
        * 没装 docker 的机器上这个页签不该出现，这里也顺便验证一下。
        */
@@ -2254,6 +2283,123 @@ function createWindow(): void {
         console.log(
           `[smoke] ${ipcHandlers.has('docker:install-probe') && ipcHandlers.has('docker:install') ? 'PASS' : 'FAIL'} 一键安装 IPC 已注册`
         )
+        // 取消链路：install:cancel IPC 要注册；控制器 abort 后信号立即置位，
+        // release() 换新通道让回滚不被掐断；取消异常要能被三处安装器共同识别。
+        const ctl = new InstallController()
+        const beforeAbort = ctl.signal.aborted
+        ctl.cancel()
+        const afterAbort = ctl.signal.aborted
+        ctl.release()
+        const afterRelease = !ctl.signal.aborted && ctl.canceled
+        const cancelOk =
+          ipcHandlers.has('install:cancel') &&
+          !beforeAbort &&
+          afterAbort &&
+          afterRelease &&
+          isInstallCanceled(new InstallCanceled()) &&
+          !isInstallCanceled(new Error('安装失败'))
+        console.log(
+          `[smoke] ${cancelOk ? 'PASS' : 'FAIL'} 安装取消信号/回滚放行与异常识别`
+        )
+        // 下载进度：curl 静默参数换成进度条，\r 刷新的百分比只增不减，重试回 0 不回退。
+        const dlCmd = withProgress('curl -fsSL --retry 2 -o /tmp/x https://e/x')
+        const seen: number[] = []
+        const report = makeDownloadReporter((p) => seen.push(p), 1)
+        report('\r#####       25.3%')
+        report('\r##########       50.1%\r#####       30.0%') // 重试回退，应忽略
+        report('\r####################100.0%')
+        const progressOk =
+          dlCmd.includes('--progress-bar') &&
+          !dlCmd.includes('-fsSL') &&
+          seen.join(',') === '25,50,100'
+        console.log(
+          `[smoke] ${progressOk ? 'PASS' : 'FAIL'} 下载进度解析 ${dlCmd.slice(0, 30)}… → ${seen.join(',')}`
+        )
+        // 上传进度：SFTP 字节数转百分比，总量未知报 0、超过总量封顶 100。
+        // 弹窗日志靠这条把「上传安装包…」画成带字节数的进度条。
+        const upPct = [uploadPercent(0, 100), uploadPercent(25, 100), uploadPercent(120, 100), uploadPercent(5, 0)]
+        const uploadPctOk = upPct.join(',') === '0,25,100,0'
+        console.log(
+          `[smoke] ${uploadPctOk ? 'PASS' : 'FAIL'} 上传字节进度转百分比 → ${upPct.join(',')}`
+        )
+        // 并行下载收口：等所有项结束、失败聚合；取消异常必须穿透而非被 allSettled 吞掉
+        {
+          const okAll = await settleDownloads([Promise.resolve(''), Promise.resolve('')])
+          const oneBad = await settleDownloads([Promise.resolve(''), Promise.resolve('a 失败')])
+          let canceledThrough = false
+          try {
+            await settleDownloads([Promise.reject(new InstallCanceled()), Promise.resolve('')])
+          } catch (e) {
+            canceledThrough = isInstallCanceled(e)
+          }
+          const parallelOk = okAll === '' && oneBad === 'a 失败' && canceledThrough
+          console.log(
+            `[smoke] ${parallelOk ? 'PASS' : 'FAIL'} 并行下载收口 ${JSON.stringify({ okAll, oneBad, canceledThrough })}`
+          )
+        }
+        // 联网 / 国内镜像来源：同一个已校验版本，只换下载通道。
+        // Compose 在国内没有官方镜像，必须走代理前缀；版本和校验值仍取 manifest。
+        const du = archBundle('x64')
+        const uOfficial = du ? downloadUrls(du, 'official') : null
+        const uTuna = du ? downloadUrls(du, 'tuna') : null
+        const uUstc = du ? downloadUrls(du, 'ustc') : null
+        const uAliyun = du ? downloadUrls(du, 'aliyun') : null
+        const dlSourcesOk =
+          !!uOfficial?.tgz.includes('download.docker.com') &&
+          !!uOfficial?.compose.startsWith('https://github.com/') &&
+          !!uTuna?.tgz.includes('mirrors.tuna.tsinghua.edu.cn') &&
+          !!uUstc?.tgz.includes('mirrors.ustc.edu.cn') &&
+          !!uAliyun?.tgz.includes('mirrors.aliyun.com') &&
+          !!uTuna?.compose.includes('ghfast.top') &&
+          sourceLabel('tuna') === '清华镜像站'
+        console.log(
+          `[smoke] ${dlSourcesOk ? 'PASS' : 'FAIL'} Docker 官方/国内镜像下载源拼接 ` +
+            `tuna=${uTuna?.tgz || '无'}`
+        )
+        // 装最新版：版本号拼进 tgz 文件名（官方与镜像站都要），版本号只接受 x.y.z
+        const uLatestOfficial = du ? downloadUrls(du, 'official', '29.10.1') : null
+        const uLatestUstc = du ? downloadUrls(du, 'ustc', '29.10.1') : null
+        const latestUrlsOk =
+          !!uLatestOfficial?.tgz.includes('/docker-29.10.1.tgz') &&
+          !!uLatestUstc?.tgz.includes('/docker-29.10.1.tgz') &&
+          !!uLatestUstc?.tgz.includes('mirrors.ustc.edu.cn') &&
+          normalizeInstallVersion('29.10.1') === '29.10.1' &&
+          normalizeInstallVersion('v29.10.1') === '' &&
+          normalizeInstallVersion('29.10.1;rm') === ''
+        console.log(
+          `[smoke] ${latestUrlsOk ? 'PASS' : 'FAIL'} Docker 最新版下载地址按版本号拼接 ` +
+            `official=${uLatestOfficial?.tgz || '无'}`
+        )
+        // 切来源要重新查该来源自己的最新版：查询走目标机 exec，地址带来源域名。
+        const fakeExec = (body: string, exit = 0, http = 200) => async (cmd: string) => ({
+          code: 0,
+          stdout: cmd.includes('uname -m')
+            ? 'x86_64\n'
+            : `${body}\n__THSHELL_HTTP__${http}\n__THSHELL_EXIT__${exit}\n`,
+          stderr: ''
+        })
+        const srcLatest = await latestVersionFromSource(
+          fakeExec('<a href="docker-27.5.1.tgz">27.5.1</a><a href="docker-29.10.1.tgz">29.10.1</a>'),
+          'ustc'
+        )
+        const srcLatestOk =
+          srcLatest.version === '29.10.1' &&
+          srcLatest.arch === 'x64' &&
+          srcLatest.url.includes('mirrors.ustc.edu.cn')
+        console.log(
+          `[smoke] ${srcLatestOk ? 'PASS' : 'FAIL'} Docker 按来源在目标机查最新版本 ` +
+            `${srcLatest.arch}/${srcLatest.version}@${srcLatest.url}`
+        )
+        // 连不上和目录里没版本要给两种不同原因，界面才能提示换镜像还是换版本
+        const srcDns = await latestVersionFromSource(fakeExec('', 6, 0), 'official')
+        const srcEmpty = await latestVersionFromSource(fakeExec('<html>empty</html>', 0, 200), 'official')
+        const srcReasonOk =
+          !srcDns.version && srcDns.reason.includes('域名解析失败') &&
+          !srcEmpty.version && srcEmpty.reason.includes('没有可解析的版本')
+        console.log(
+          `[smoke] ${srcReasonOk ? 'PASS' : 'FAIL'} Docker 来源失败原因可区分 ` +
+            `dns=${srcDns.reason || '无'} empty=${srcEmpty.reason || '无'}`
+        )
         } // ── /install
 
         // ── 分段 registry：仓库配置与 data-root（命令构造 + 编排）（pnpm verify -- docker:registry）
@@ -2348,18 +2494,18 @@ function createWindow(): void {
         let hasTab = false
         for (let i = 0; i < 40; i++) {
           hasTab = (await js(
-            `!![...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('容器'))`
+            `!![...document.querySelectorAll('.seg-btn')].find((b) => b.textContent.includes('Docker'))`
           )) as boolean
           if (hasTab) break
           await wait(250)
         }
-        console.log(`[smoke] ${hasTab ? 'PASS' : 'FAIL'} 「容器」页签${hasTab ? '已出现' : '没有出现'}`)
+        console.log(`[smoke] ${hasTab ? 'PASS' : 'FAIL'} 「Docker」页签${hasTab ? '已出现' : '没有出现'}`)
         if (!hasTab) {
           finish()
           return
         }
 
-        await clickSeg('容器')
+        await clickSeg('Docker')
         await wait(3000)
 
         /**
@@ -2378,7 +2524,7 @@ function createWindow(): void {
         })()`)) as { title: string; hasInstallBtn: boolean; facts: string[] } | null
         if (guide) {
           console.log(
-            `[smoke] ${guide.title.includes('还没有安装 Docker') && guide.hasInstallBtn ? 'PASS' : 'FAIL'} 未装引擎时「容器」页显示安装引导 ${JSON.stringify(guide)}`
+            `[smoke] ${guide.title.includes('还没有安装 Docker') && guide.hasInstallBtn ? 'PASS' : 'FAIL'} 未装引擎时「Docker」页显示安装引导 ${JSON.stringify(guide)}`
           )
           await shot('docker-install-guide.png')
           // 引导页上的按钮必须真的能开弹窗；开了再关，别在冒烟里真往人家机器上装东西
@@ -3653,7 +3799,7 @@ function createWindow(): void {
         // 有些镜像（distroless/scratch）没有 sh，失败也正常，只截图不断言。
         // 注意：clickSeg 只切顶层页签，Docker 面板内部的子页签还停在「卷」，
         // 要再点 .dk-sub 里的「容器」子页签，shell 按钮才存在。
-        await clickSeg('容器')
+        await clickSeg('Docker')
         await wait(1500)
         await js(
           `[...document.querySelectorAll('.dk-sub .seg-btn')].find((b) => b.textContent.includes('容器'))?.click()`
@@ -10733,6 +10879,8 @@ app.on('before-quit', () => {
 
 function registerIpc(): void {
   // ---------- 配置 ----------
+  register('version:catalog', (force?: boolean) => loadVersionCatalog(!!force))
+  register('version:inventory', () => bundledInventory())
   register('config:load', () => store.load())
   register('config:save', (config) => store.save(config))
 
@@ -10907,19 +11055,59 @@ function registerIpc(): void {
       safeSend('docker:registry-config-step', { sessionId, step, message })
     )
   )
-  register('docker:install-probe', (sessionId: string) => probeInstall(dock(sessionId)))
-  register('docker:install', async (sessionId: string, allowReplace?: boolean) => {
-    const sftp = await ssh.getSftp(sessionId)
-    return installDocker(
-      dock(sessionId),
-      (localPath, remotePath, transferId) =>
-        uploadLocal(sftp, localPath, remotePath, emitProgress, sessionId, transferId).then(
-          () => undefined
-        ),
-      (step, message) => safeSend('docker:install-step', { sessionId, step, message }),
-      { allowReplace: allowReplace === true }
-    )
-  })
+  register('docker:install-probe', (sessionId: string, source?: DockerInstallSource) =>
+    probeInstall(dock(sessionId), source)
+  )
+  register('docker:latest-version', (sessionId: string, source?: DockerInstallSource) =>
+    latestVersionFromSource(dock(sessionId), source || 'bundled')
+  )
+  register(
+    'docker:install',
+    async (
+      sessionId: string,
+      allowReplace?: boolean,
+      source?: DockerInstallSource,
+      version?: string
+    ) => {
+      // 联网模式只下载不上传，没必要为它开 SFTP
+      const sftp = source && source !== 'bundled' ? null : await ssh.getSftp(sessionId)
+      const ctl = beginInstall(sessionId)
+      try {
+        return await installDocker(
+          (command) => ssh.exec(sessionId, command, ctl.signal),
+          sftp
+            ? (localPath, remotePath, transferId, onProgress) =>
+                // 同一帧进度两处用：底部「传输」面板照常落盘，同时回传安装弹窗的日志行
+                uploadLocal(
+                  sftp,
+                  localPath,
+                  remotePath,
+                  (p) => {
+                    emitProgress(p)
+                    onProgress?.(p.transferred, p.total)
+                  },
+                  sessionId,
+                  transferId
+                ).then(() => undefined)
+            : async () => {
+                throw new Error('联网模式不应上传文件')
+              },
+          (step, message, percent, fileKey, bytes) =>
+            safeSend('docker:install-step', { sessionId, step, message, percent, fileKey, bytes }),
+          {
+            allowReplace: allowReplace === true,
+            source,
+            version,
+            signal: ctl.signal,
+            onCanceled: () => ctl.release(),
+            execStream: streamExecFor(sessionId, ctl)
+          }
+        )
+      } finally {
+        endInstall(sessionId, ctl)
+      }
+    }
+  )
   register('docker:containers', (sessionId: string) => dockerContainers(dock(sessionId)))
   register('docker:container-action', (sessionId: string, id: string, action: any, force?: boolean) =>
     dockerContainerAction(dock(sessionId), id, action, force)
@@ -11393,6 +11581,13 @@ function registerIpc(): void {
   register('transfer:pause', (id: string) => pauseTask(id))
   register('transfer:resume', (id: string) => resumeTask(id))
   register('transfer:cancel', (id: string) => cancelTask(id))
+  /** 取消正在进行的安装（Docker）；没有进行中的安装时返回 false */
+  register('install:cancel', (sessionId: string) => {
+    const ctl = installControllers.get(sessionId)
+    if (!ctl || ctl.canceled) return false
+    ctl.cancel()
+    return true
+  })
 
   register('sftp:list', async (sessionId: string, remotePath: string) => {
     // 冒烟模式要知道当前标签页的真实 sessionId 才能灌假进度，顺手记一下

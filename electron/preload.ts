@@ -5,6 +5,7 @@ import type {
   DockerComposeImportStep,
   DockerDataRootRequest,
   DockerDataRootStep,
+  DockerInstallSource,
   DockerInstallStep,
   DockerRegistryConfigStep,
   DockerLogEvent,
@@ -37,11 +38,16 @@ function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
 }
 
 const api: ThShellApi = {
+  installCancel: (sessionId: string) => ipcRenderer.invoke('install:cancel', sessionId),
   config: {
     load: () => ipcRenderer.invoke('config:load'),
     save: (config: AppConfig) => ipcRenderer.invoke('config:save', config),
     exportConfig: () => ipcRenderer.invoke('config:export'),
     importConfig: () => ipcRenderer.invoke('config:import')
+  },
+  version: {
+    catalog: (force?: boolean) => ipcRenderer.invoke('version:catalog', force),
+    inventory: () => ipcRenderer.invoke('version:inventory')
   },
   theme: {
     set: (theme: 'light' | 'dark' | 'system') => ipcRenderer.invoke('theme:set', theme)
@@ -212,9 +218,16 @@ const api: ThShellApi = {
       ipcRenderer.invoke('docker:registry-config-apply', sessionId, req),
     onRegistryConfigStep: (cb) =>
       subscribe<DockerRegistryConfigStep>('docker:registry-config-step', cb),
-    installProbe: (sessionId: string) => ipcRenderer.invoke('docker:install-probe', sessionId),
-    installDocker: (sessionId: string, allowReplace?: boolean) =>
-      ipcRenderer.invoke('docker:install', sessionId, allowReplace),
+    installProbe: (sessionId: string, source?: DockerInstallSource) =>
+      ipcRenderer.invoke('docker:install-probe', sessionId, source),
+    latestVersion: (sessionId: string, source?: DockerInstallSource) =>
+      ipcRenderer.invoke('docker:latest-version', sessionId, source),
+    installDocker: (
+      sessionId: string,
+      allowReplace?: boolean,
+      source?: DockerInstallSource,
+      version?: string
+    ) => ipcRenderer.invoke('docker:install', sessionId, allowReplace, source, version),
     onInstallStep: (cb) => subscribe<DockerInstallStep>('docker:install-step', cb),
     containers: (sessionId: string) => ipcRenderer.invoke('docker:containers', sessionId),
     containerAction: (
@@ -282,7 +295,7 @@ const api: ThShellApi = {
       ipcRenderer.invoke('docker:compose-services', sessionId, project),
     prune: (sessionId: string, target: 'container' | 'image' | 'volume' | 'builder' | 'all') =>
       ipcRenderer.invoke('docker:prune', sessionId, target)
-  }
+  },
 }
 
 contextBridge.exposeInMainWorld('api', api)

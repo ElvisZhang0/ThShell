@@ -1729,16 +1729,19 @@ onBeforeUnmount(() => {
                 <span class="fname truncate">{{ entry.name }}</span>
               </span>
               <!-- 不能写的标红：这一列最常被用来判断"要不要 sudo"，扫一眼就得看出来 -->
-              <span
+              <el-tooltip :content="permHint(entry)" placement="top" :show-after="400">
+                <span
                 class="col-mode mono"
                 :class="{ nowrite: entry.writable === false }"
-                :title="permHint(entry)"
-              >
+                >
                 {{ entry.modeText || '—' }}
-              </span>
-              <span class="col-owner mono truncate" :title="ownerHint(entry)">
+                </span>
+              </el-tooltip>
+              <el-tooltip :content="ownerHint(entry)" placement="top" :show-after="400">
+                <span class="col-owner mono truncate">
                 {{ ownerText(entry) }}
-              </span>
+                </span>
+              </el-tooltip>
               <span class="col-size mono">{{ entry.isDir ? '—' : formatSize(entry.size) }}</span>
               <span class="col-time mono">{{ formatTime(entry.mtime) }}</span>
             </div>
@@ -1814,7 +1817,9 @@ onBeforeUnmount(() => {
         >
           <span class="edit-badge" :class="editDialog.side">{{ editDialog.side === 'local' ? '本地' : '远程' }}</span>
           <el-icon v-if="editWin.mode === 'min'" class="min-ico"><EditPen /></el-icon>
-          <span class="edit-name mono truncate" :title="editDialog.path">{{ editDialog.name }}</span>
+          <el-tooltip :content="editDialog.path" placement="top" :show-after="400">
+            <span class="edit-name mono truncate">{{ editDialog.name }}</span>
+          </el-tooltip>
           <!-- 没写权限时先说清楚，别等用户改完点保存才发现 -->
           <span v-if="!editDialog.writable" class="edit-ro">{{
             editDialog.readonlyReason || '只读 · 无写权限'
@@ -1937,7 +1942,9 @@ onBeforeUnmount(() => {
             {{ logDialog.side === 'local' ? '本地' : '远程' }}
           </span>
           <el-icon v-if="logWin.mode === 'min'" class="min-ico"><Tickets /></el-icon>
-          <span class="edit-name mono truncate" :title="logDialog.path">{{ logDialog.name }}</span>
+          <el-tooltip :content="logDialog.path" placement="top" :show-after="400">
+            <span class="edit-name mono truncate">{{ logDialog.name }}</span>
+          </el-tooltip>
           <span class="log-tag">日志 · 只读</span>
           <!-- 文件比要的行数长，得说清楚"上面还有"，否则会以为日志只有这么点 -->
           <span v-if="logDialog.truncated" class="log-cut">前面还有内容</span>
@@ -2016,9 +2023,11 @@ onBeforeUnmount(() => {
             {{ previewDialog.side === 'local' ? '本地' : '远程' }}
           </span>
           <el-icon v-if="previewWin.mode === 'min'" class="min-ico"><View /></el-icon>
-          <span class="edit-name mono truncate" :title="previewDialog.path">
+          <el-tooltip :content="previewDialog.path" placement="top" :show-after="400">
+            <span class="edit-name mono truncate">
             {{ previewDialog.name }}
-          </span>
+            </span>
+          </el-tooltip>
           <span class="preview-tag" :class="{ off: !previewRenderable }">{{ previewTag }}</span>
           <WinControls
             :maximized="previewWin.mode === 'max'"

@@ -3,9 +3,13 @@ import path from 'path'
 import crypto from 'crypto'
 import type {
   ConfigResult,
-  DockerInstallProbe
+  DockerInstallProbe,
+  DockerInstallSource
 } from '../types'
 import type { ExecFn } from './metrics'
+import { InstallCanceled, isInstallCanceled, type StreamExecFn } from './install-cancel'
+import { makeDownloadReporter, settleDownloads, uploadPercent, withProgress } from './download-progress'
+import { parseDockerLatest } from './version-catalog'
 import { privileged } from './syscfg'
 
 /**
@@ -329,6 +333,144 @@ export function bundledDockerVersion(arch: ArchKey | 'unknown'): string {
   return archBundle(arch)?.docker?.version || ''
 }
 
+/** 安装版本只接受 x.y.z；版本目录拿到的号先过这一关再拼 URL，防止拼出奇怪路径 */
+export function normalizeInstallVersion(v?: string): string {
+  return v && /^\d+\.\d+\.\d+$/.test(v) ? v : ''
+}
+
+/** 国内镜像站的静态包根目录；只作为下载通道，版本和校验值仍取 manifest 里的官方数据 */
+const DOCKER_MIRROR_BASE: Record<'tuna' | 'ustc' | 'aliyun', string> = {
+  tuna: 'https://mirrors.tuna.tsinghua.edu.cn/docker-ce/linux/static/stable',
+  ustc: 'https://mirrors.ustc.edu.cn/docker-ce/linux/static/stable',
+  aliyun: 'https://mirrors.aliyun.com/docker-ce/linux/static/stable'
+}
+/** 查询「当前来源最新版本」时四个来源共用一个静态包根目录表 */
+const DOCKER_SOURCE_BASE: Record<Exclude<DockerInstallSource, 'bundled'>, string> = {
+  official: 'https://download.docker.com/linux/static/stable',
+  ...DOCKER_MIRROR_BASE
+}
+
+/**
+ * 在目标机上查当前下载来源目录里最新可下载的 Docker 版本。
+ * 下载发生在服务器侧，所以版本号也必须从服务器侧看——本机能访问的站未必和它一致。
+ */
+export async function latestVersionFromSource(
+  exec: ExecFn,
+  source: DockerInstallSource
+): Promise<{ version: string; arch: string; url: string; reason: string }> {
+  if (source === 'bundled') return { version: '', arch: '', url: '', reason: '' }
+  const uname = await exec('uname -m 2>/dev/null || true')
+  const arch = normalizeArch(uname.stdout.trim())
+  const bundle = arch === 'unknown' ? undefined : archBundle(arch)
+  if (!bundle?.docker.url) {
+    return { version: '', arch, url: '', reason: '这个架构没有 Docker 静态包的目录信息' }
+  }
+  let dir = ''
+  try {
+    const parts = new URL(bundle.docker.url).pathname.split('/').filter(Boolean)
+    dir = parts[parts.length - 2] || ''
+  } catch {
+    /* 清单里的地址异常，下面统一回落 */
+  }
+  const base = DOCKER_SOURCE_BASE[source as Exclude<DockerInstallSource, 'bundled'>]
+  if (!dir || !base) {
+    return { version: '', arch, url: '', reason: '这个架构在当前来源没有对应目录' }
+  }
+  const url = `${base}/${dir}/`
+  // 退出码和 HTTP 状态一起带回来：界面要能区分「连不上」和「目录里没版本」
+  const probe = await exec(
+    `curl -sSL --connect-timeout 8 -m 20 -w '\\n__THSHELL_HTTP__%{http_code}\\n' ${sq(url)} 2>/dev/null; ` +
+      `printf '\\n__THSHELL_EXIT__%s\\n' "$?"`
+  )
+  const out = probe.stdout || ''
+  const codeMatch = out.match(/__THSHELL_EXIT__(-?\d+)/)
+  const httpMatch = out.match(/__THSHELL_HTTP__(\d{3})/)
+  const code = codeMatch ? Number(codeMatch[1]) : -1
+  const status = httpMatch ? Number(httpMatch[1]) : 0
+  const version = parseDockerLatest(out, dir)
+  return {
+    version,
+    arch,
+    url,
+    reason: version ? '' : sourceFailureReason(code, status, url)
+  }
+}
+
+/** 查询失败的具体原因，直接显示在安装弹窗的版本说明区 */
+function sourceFailureReason(code: number, status: number, url: string): string {
+  let host = url
+  try {
+    host = new URL(url).host
+  } catch {
+    /* 地址拼得不对就原样显示 */
+  }
+  if (code === 5) return `连不上：代理地址无法解析（${host}）`
+  if (code === 6) return `连不上：域名解析失败（${host}），检查 DNS 或网络`
+  if (code === 7) return `连不上：连接被拒绝或主机不可达（${host}）`
+  if (code === 28) return `连不上：连接或读取超时（${host}）`
+  if ([35, 51, 58, 60, 77].includes(code)) return `连不上：HTTPS 证书校验失败（${host}）`
+  if (code === 56) return `连不上：网络读取失败（${host}）`
+  if (code !== 0) return `连不上：请求失败（${host}，curl 退出码 ${code}）`
+  if (status === 404) return `当前来源没有这个目录（HTTP 404：${url}）`
+  if (status >= 400) return `当前来源拒绝访问（HTTP ${status}：${url}）`
+  if (!status) return `当前来源没有返回目录内容（${url}）`
+  return `当前来源目录里没有可解析的版本（${url}）`
+}
+
+/** Compose 在 GitHub 发布，国内没有官方镜像，走通用加速前缀 */
+const COMPOSE_PROXY = 'https://ghfast.top/'
+
+/** 按来源算出两个下载地址；manifest 没记官方地址时返回 null（只能离线装） */
+export function downloadUrls(
+  bundle: BundleArch,
+  source: DockerInstallSource,
+  version?: string
+): { tgz: string; compose: string } | null {
+  const official = bundle.docker.url
+  if (!official) return null
+  const want = normalizeInstallVersion(version)
+  let tgz = official
+  // 用户选了最新版：官方/镜像站都按版本号拼地址，不再用 manifest 里那条内置版本地址
+  if (want && want !== bundle.docker.version) {
+    try {
+      const u = new URL(official)
+      const oldName = `docker-${bundle.docker.version}.tgz`
+      const newName = `docker-${want}.tgz`
+      if (!u.pathname.endsWith(oldName)) return null
+      u.pathname = u.pathname.slice(0, -oldName.length) + newName
+      tgz = u.toString()
+    } catch {
+      return null
+    }
+  }
+  if (source === 'official') {
+    return { tgz, compose: bundle.compose?.url || '' }
+  }
+  const base = DOCKER_MIRROR_BASE[source as 'tuna' | 'ustc' | 'aliyun']
+  if (!base) return null
+  let tail: string
+  try {
+    tail = new URL(tgz).pathname.replace(/^\/linux\/static\/stable/, '')
+  } catch {
+    return null
+  }
+  const compose = bundle.compose?.url ? `${COMPOSE_PROXY}${bundle.compose.url}` : ''
+  return { tgz: `${base}${tail}`, compose }
+}
+
+/** 界面文案用：这个来源叫什么 */
+export function sourceLabel(source: DockerInstallSource): string {
+  return (
+    {
+      bundled: '离线内置包',
+      official: 'Docker 官方站点',
+      tuna: '清华镜像站',
+      ustc: '中科大镜像站',
+      aliyun: '阿里云镜像站'
+    }[source] || '离线内置包'
+  )
+}
+
 /** 单个文件是否就位：存在、大小对、sha256 对 */
 function partReady(rel: string, meta: BundlePart | null | undefined): boolean {
   if (!meta || !meta.sha256 || typeof meta.size !== 'number') return false
@@ -411,25 +553,11 @@ function splitSection(raw: string, tag: string, next: string | null): string {
   return (end < 0 ? raw.slice(from) : raw.slice(from, end)).trim()
 }
 
-/** 取版本号前几段数字：'27.5.1, build 9f9e405' → [27,5,1] */
-function versionParts(raw: string): number[] {
-  const m = raw.trim().match(/^(\d+)\.(\d+)(?:\.(\d+))?/)
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : []
-}
-
-/** 前者是否比后者新；任一方认不出来就返回 false（不轻易判成降级） */
-function versionNewer(a: string, b: string): boolean {
-  const x = versionParts(a)
-  const y = versionParts(b)
-  if (x.length < 2 || y.length < 2) return false
-  for (let i = 0; i < 3; i++) {
-    if (x[i] !== y[i]) return x[i] > y[i]
-  }
-  return false
-}
-
 /** 只读预检：不下发任何写操作 */
-export async function probeInstall(exec: ExecFn): Promise<DockerInstallProbe> {
+export async function probeInstall(
+  exec: ExecFn,
+  source: DockerInstallSource = 'bundled'
+): Promise<DockerInstallProbe> {
   const raw = (await exec(probeCommand())).stdout
   const machine = splitSection(raw, '@@ARCH@@', '@@KERNEL@@')
   const arch = normalizeArch(machine)
@@ -475,10 +603,17 @@ export async function probeInstall(exec: ExecFn): Promise<DockerInstallProbe> {
   if (!kernelOk) blockers.push(`内核 ${kernel || '未知'} 过低，Docker 最低要求 ${MIN_KERNEL_MAJOR}.${MIN_KERNEL_MINOR}`)
   if (!perm.ok) blockers.push(perm.why)
   if (!spaceOk) blockers.push(`剩余空间不足 ${(MIN_FREE_BYTES / 1024 ** 3).toFixed(0)}GB（当前约 ${(avail / 1024 ** 3).toFixed(1)}GB）`)
-  if (arch !== 'unknown' && !bundle.ready) {
+  // 联网模式不依赖内置包，缺内置包不该挡住安装
+  if (arch !== 'unknown' && !bundle.ready && source === 'bundled') {
     blockers.push(
       `内置安装包缺失或不完整（${arch}：${bundle.reason}）。` +
         `冷门架构默认不随安装包分发，出包机器上执行 \`pnpm fetch:docker-bin --arch ${arch}\` 后重新打包即可支持`
+    )
+  }
+  if (source !== 'bundled' && arch !== 'unknown') {
+    warnings.push(
+      `会从${sourceLabel(source)}下载 Docker ${bundle.dockerVersion || '（版本未知）'}，` +
+        '下载后验证安装包，失败自动回滚；这台机器需要能访问该站点'
     )
   }
   if (iptables !== 'YES') warnings.push('未检测到 iptables，容器端口映射（-p）可能不可用；容器本身仍可运行')
@@ -494,17 +629,11 @@ export async function probeInstall(exec: ExecFn): Promise<DockerInstallProbe> {
     )
   }
 
-  // 已装旧版不再当作阻断：改成让用户选"覆盖 / 不装"。但降级要单独提醒一次。
-  // 比的是**该架构**内置的版本 —— ppc64le 那批内置 29.x，跟 x86 的 27.5.1 不是一回事
-  const bundledVersion = bundle.dockerVersion
-  const installedNewer =
-    installed && !!bundledVersion && versionNewer(installedVersion, bundledVersion)
+  // 已装旧版不再当作阻断：改成让用户选"覆盖 / 不装"。
+  // 是不是降级这里不判 —— 本次装哪个版本由界面上的来源+版本选择决定（可能正好等于或高于现有版本），
+  // 预检阶段只能看到一个固定的内置版本，拿它比会得出错误的「降级」结论。
   if (installed) {
-    warnings.push(
-      installedNewer
-        ? `现有 Docker ${installedVersion} 比内置的 ${bundledVersion} 还新，覆盖等于降级，Docker 不支持降级，可能起不来`
-        : `将覆盖现有 Docker ${installedVersion}（保留 /var/lib/docker 里的镜像、容器、卷）`
-    )
+    warnings.push(`将覆盖现有 Docker ${installedVersion}（保留 /var/lib/docker 里的镜像、容器、卷）`)
   }
   if (bundle.ready && !bundle.hasCompose) {
     warnings.push('该架构官方没有 Compose 插件包：只装 Docker 引擎，`docker compose` 命令不可用')
@@ -524,8 +653,7 @@ export async function probeInstall(exec: ExecFn): Promise<DockerInstallProbe> {
     installedKind,
     installedActive: activeRaw === 'active',
     installedEnabled: enabledRaw === 'enabled',
-    installedNewer,
-    bundledVersion,
+    bundledVersion: bundle.dockerVersion,
     bundledComposeVersion: bundle.composeVersion,
     bundleCompose: bundle.hasCompose,
     bundleReady: bundle.ready,
@@ -537,11 +665,16 @@ export async function probeInstall(exec: ExecFn): Promise<DockerInstallProbe> {
   }
 }
 
-/** 上传回调：由 main.ts 注入，复用 SFTP 进度与取消注册表 */
+/**
+ * 上传回调：由 main.ts 注入，复用 SFTP 进度与取消注册表。
+ * onProgress 把底层 SFTP 的字节进度回传进来，让安装弹窗的日志行也能画出进度条 ——
+ * 没有它的话上传只有底部「传输」面板有进度，弹窗里干等一行死文字。
+ */
 export type InstallUpload = (
   localPath: string,
   remotePath: string,
-  transferId: string
+  transferId: string,
+  onProgress?: (sent: number, total: number) => void
 ) => Promise<void>
 
 /**
@@ -764,6 +897,22 @@ export interface InstallOptions {
    * 数据目录 /var/lib/docker 一律不动。失败回滚会把旧二进制放回去并尽量拉旧服务。
    */
   allowReplace?: boolean
+  /** 安装包来源：离线内置 / 官方站点 / 国内镜像站，默认离线 */
+  source?: DockerInstallSource
+  /**
+   * 联网安装的 Docker 版本（x.y.z）。与内置版本不同时按版本号拼下载地址，
+   * 且因没有权威校验文件，只做「能解压」检查；失败照常回滚并回传具体原因。
+   */
+  version?: string
+  /** 取消信号：主进程掐断当前 exec 通道，安装器在每步之间也能主动停下 */
+  signal?: AbortSignal
+  /**
+   * 收到取消后回调，让主进程换一条不带 signal 的 exec 给回滚用。
+   * 不换的话回滚命令会被同一个已 abort 的 signal 立刻掐断，半装状态留一地。
+   */
+  onCanceled?: () => void
+  /** 流式执行，用于把 curl 的下载进度实时回传；不传则退化为普通 exec 无进度 */
+  execStream?: StreamExecFn
 }
 
 /**
@@ -772,15 +921,28 @@ export interface InstallOptions {
 export async function installDocker(
   exec: ExecFn,
   upload: InstallUpload,
-  onStep?: (step: string, message: string) => void,
+  onStep?: (
+    step: string,
+    message: string,
+    percent?: number,
+    fileKey?: string,
+    bytes?: { sent: number; total: number }
+  ) => void,
   opts: InstallOptions = {}
 ): Promise<ConfigResult> {
   const logs: string[] = []
-  const emit = (step: string, message: string) => {
-    logs.push(`[${step}] ${message}`)
-    onStep?.(step, message)
+  const emit = (
+    step: string,
+    message: string,
+    percent?: number,
+    fileKey?: string,
+    bytes?: { sent: number; total: number }
+  ) => {
+    logs.push(`[${step}] ${message}${percent === undefined ? '' : ` ${percent}%`}`)
+    onStep?.(step, message, percent, fileKey, bytes)
   }
   const run = async (name: string, message: string, cmd: string): Promise<string> => {
+    if (opts.signal?.aborted) throw new InstallCanceled()
     emit(name, message)
     const r = await exec(cmd)
     if (r.code !== 0) {
@@ -790,8 +952,49 @@ export async function installDocker(
     return r.stdout
   }
 
+  /** 下载：带 execStream 时把 curl 的进度条解析成百分比实时回传，否则退化为普通 run */
+  /**
+   * 单个下载项。fileKey 让界面把同一文件的多条进度归到同一行；
+   * 返回失败原因而不是直接抛，交给调用方等所有并行项都收口再统一处理。
+   */
+  const downloadWithProgress = async (
+    message: string,
+    cmd: string,
+    fileKey: string
+  ): Promise<string> => {
+    if (opts.signal?.aborted) throw new InstallCanceled()
+    try {
+      if (!opts.execStream) {
+        await run('download', message, cmd)
+        return ''
+      }
+      // 先给 0% 占位：两个下载项一发出就各占一行，界面上能看出是并行的，
+      // 而不是等第一块进度回来才冒出一条，另一个看起来像「没在下载」
+      emit('download', message, 0, fileKey)
+      const report = makeDownloadReporter((p) => emit('download', message, p, fileKey))
+      const r = await opts.execStream(withProgress(cmd), report)
+      if (r.code !== 0) {
+        const detail = (r.stderr || r.stdout).trim().slice(0, 500)
+        const hint = /(404|not found)/i.test(detail)
+          ? '；该来源没有这个版本或架构的包，换一个来源或改用已校验版本'
+          : ''
+        return `${message}失败${detail ? `：${detail}` : ''}${hint}`
+      }
+      emit('download', `${message}已完成`, 100, fileKey)
+      return ''
+    } catch (err) {
+      if (isInstallCanceled(err)) throw err
+      return `${message}失败：${err instanceof Error ? err.message : String(err)}`
+    }
+  }
+
+  const source: DockerInstallSource = opts.source || 'bundled'
+  if (opts.version && !normalizeInstallVersion(opts.version)) {
+    return { ok: false, log: `安装版本号不合法（${opts.version}），已中止` }
+  }
+
   // 再预检一次：UI 那次只是展示，真正安装前必须确认现在还能装（防止这期间有人装了）
-  const probe = await probeInstall(exec)
+  const probe = await probeInstall(exec, source)
   if (probe.blockers.length) {
     return { ok: false, log: `预检未通过：\n${probe.blockers.map((b) => ` - ${b}`).join('\n')}` }
   }
@@ -808,13 +1011,29 @@ export async function installDocker(
   const arch = probe.arch as ArchKey
   const bundle = archBundle(arch)
   if (!bundle) return { ok: false, log: `manifest.json 里没有 ${arch} 的内置包定义，安装中止` }
+  const want = normalizeInstallVersion(opts.version)
+  // 只有「联网 + 与内置不同的合法版本号」才走最新版通道；内置包和同版本联网仍走权威校验
+  const onlineVersion = source !== 'bundled' && want && want !== bundle.docker.version ? want : ''
   // 官方不发 compose 的架构（现在没有，留个口子）只装引擎
   const hasCompose = !!bundle.compose
   const dir = bundleArchDir(arch)
   const localTgz = path.join(dir, 'docker.tgz')
   const localCompose = path.join(dir, 'docker-compose')
-  if (!fs.existsSync(localTgz) || (hasCompose && !fs.existsSync(localCompose))) {
+  if (source === 'bundled' && (!fs.existsSync(localTgz) || (hasCompose && !fs.existsSync(localCompose)))) {
     return { ok: false, log: `本地内置包不完整（${arch}），请重新安装应用或运行 pnpm fetch:docker-bin` }
+  }
+  // 联网模式至少要拿得到下载地址；装内置同版本时还要有权威校验值（坏包不能靠本地自证）
+  const urls = source === 'bundled' ? null : downloadUrls(bundle, source, onlineVersion)
+  if (
+    source !== 'bundled' &&
+    (!urls ||
+      (!onlineVersion && !bundle.docker.sha256) ||
+      (hasCompose && !bundle.compose?.sha256))
+  ) {
+    return {
+      ok: false,
+      log: `${sourceLabel(source)}缺少这个架构的${onlineVersion ? '下载地址' : '下载地址或官方校验值'}，请换一个来源或改用已校验版本`
+    }
   }
 
   // 远端临时目录：随机 token 不经过渲染层，文件名全内置常量
@@ -833,29 +1052,99 @@ export async function installDocker(
   try {
     await run('prepare', `准备临时目录 ${remoteDir}…`, `mkdir -p ${sq(remoteDir)} && chmod 700 ${sq(remoteDir)}`)
 
-    // 两个包各占一条底部传输进度（uploadLocal 内部会登记/收口）
-    emit('upload', '上传安装包…')
-    await upload(localTgz, remoteTgz, `docker-install-${token}-a`)
-    if (hasCompose) {
-      emit('upload', '上传 Docker Compose 插件…')
-      await upload(localCompose, remoteCompose, `docker-install-${token}-b`)
+    if (source === 'bundled') {
+      /**
+       * 上传也走进度条：底层 SFTP 的字节进度由 onProgress 回传，这里转成
+       * percent + bytes 发给弹窗，和下载那两行长得一样。两个包共用一条 SFTP
+       * 连接、只能串行传，所以第二个包要等第一个收尾再开始（fileKey 分开，
+       * 界面上仍是两行，不会互相覆盖）。
+       */
+      const uploadWithProgress = async (
+        message: string,
+        local: string,
+        remote: string,
+        fileKey: string
+      ) => {
+        if (opts.signal?.aborted) throw new InstallCanceled()
+        emit('upload', message, 0, fileKey, { sent: 0, total: 0 })
+        await upload(local, remote, `docker-install-${token}-${fileKey}`, (sent, total) => {
+          emit('upload', message, uploadPercent(sent, total), fileKey, { sent, total })
+        })
+        emit('upload', `${message}已完成`, 100, fileKey)
+      }
+      await uploadWithProgress('上传安装包…', localTgz, remoteTgz, 'a')
+      if (hasCompose) {
+        await uploadWithProgress('上传 Docker Compose 插件…', localCompose, remoteCompose, 'b')
+      }
+    } else {
+      const curl = (url: string, dest: string) =>
+        `curl -fsSL --retry 2 --connect-timeout 15 -o ${sq(dest)} ${sq(url)}`
+      const installVersion = onlineVersion || bundle.docker.version || '安装包'
+      if (hasCompose) emit('download', 'Docker 与 Compose 插件并行下载…')
+      // 安装包与插件各走一条 SSH 通道同时下载，谁先完成都行；全部收口后统一判失败
+      const jobs: Promise<string>[] = [
+        downloadWithProgress(`下载 Docker ${installVersion}…`, curl(urls!.tgz, remoteTgz), 'tgz')
+      ]
+      if (hasCompose) {
+        jobs.push(
+          downloadWithProgress('下载 Docker Compose 插件…', curl(urls!.compose, remoteCompose), 'compose')
+        )
+      }
+      const failures = await settleDownloads(jobs)
+      if (failures) throw new Error(failures)
     }
 
-    // 远端校验：sha256 必须和本地一致
-    const expectTgz = sha256File(localTgz)
-    const expectCompose = hasCompose ? sha256File(localCompose) : ''
-    const sums = await run(
-      'verify',
-      hasCompose ? '校验两个安装包的 sha256…' : '校验安装包的 sha256…',
-      `cd ${sq(remoteDir)} && sha256sum docker.tgz${hasCompose ? ' docker-compose' : ''} 2>&1`
-    )
-    const got = new Map<string, string>()
-    for (const line of sums.split('\n')) {
-      const m = line.trim().match(/^([a-f0-9]{64})\s+(\S+)$/i)
-      if (m) got.set(m[2], m[1].toLowerCase())
+    // Compose 版本始终来自内置清单，仍按权威 sha256 校验
+    if (hasCompose) {
+      const expectCompose =
+        source === 'bundled' ? sha256File(localCompose) : bundle.compose!.sha256.toLowerCase()
+      const sums = await run(
+        'verify',
+        '校验 Compose 插件的 sha256…',
+        `cd ${sq(remoteDir)} && sha256sum docker-compose 2>&1`
+      )
+      const got = new Map<string, string>()
+      for (const line of sums.split('\n')) {
+        const m = line.trim().match(/^([a-f0-9]{64})\s+(\S+)$/i)
+        if (m) got.set(m[2], m[1].toLowerCase())
+      }
+      if (got.get('docker-compose') !== expectCompose) {
+        throw new Error('Compose 插件 sha256 校验不一致，传输可能损坏，已中止安装')
+      }
     }
-    if (got.get('docker.tgz') !== expectTgz || (hasCompose && got.get('docker-compose') !== expectCompose)) {
-      throw new Error('安装包 sha256 校验不一致，传输可能损坏，已中止安装')
+
+    if (onlineVersion) {
+      // 用户选了最新版：没有权威 sha256 可校，按约定只确认包能解开；
+      // 不是有效 tgz（404 页面、HTML 错误页、半截包）在这里就报具体原因并回滚。
+      emit('verify', `检查 Docker ${onlineVersion} 安装包是否完整…`)
+      const t = await exec(`tar -tzf ${sq(remoteTgz)} >/dev/null 2>&1 && echo OK || echo BAD`)
+      if (!t.stdout.includes('OK')) {
+        throw new Error(
+          `下载的 Docker ${onlineVersion} 安装包无法解压，可能下载不完整或该地址返回的不是安装包；换一个来源或改用已校验版本`
+        )
+      }
+      emit('verify', `Docker ${onlineVersion} 没有官方校验文件，已跳过 sha256；改用可解压性检查`)
+    } else {
+      // 内置包 / 联网装内置同版本：和 manifest 里记的官方 sha256 比，来源不同不影响权威值
+      const expectTgz =
+        source === 'bundled' ? sha256File(localTgz) : bundle.docker.sha256.toLowerCase()
+      const sums = await run(
+        'verify',
+        '校验 Docker 安装包的 sha256…',
+        `cd ${sq(remoteDir)} && sha256sum docker.tgz 2>&1`
+      )
+      const got = new Map<string, string>()
+      for (const line of sums.split('\n')) {
+        const m = line.trim().match(/^([a-f0-9]{64})\s+(\S+)$/i)
+        if (m) got.set(m[2], m[1].toLowerCase())
+      }
+      if (got.get('docker.tgz') !== expectTgz) {
+        throw new Error(
+          source === 'bundled'
+            ? '安装包 sha256 校验不一致，传输可能损坏，已中止安装'
+            : '下载内容与官方校验值不一致，已中止安装。可换一个下载源重试'
+        )
+      }
     }
 
     // 备份 daemon.json（存在才备，回滚时区分"还原"还是"删除"）
@@ -990,9 +1279,17 @@ export async function installDocker(
     )
     return { ok: true, log: logs.join('\n') }
   } catch (err) {
+    const canceled = isInstallCanceled(err)
     const reason = err instanceof Error ? err.message : String(err)
-    const rollback: string[] = [`失败：${reason}`]
-    emit('rollback', '安装失败，开始回滚…')
+    // 先把 exec 换成不带 signal 的通道，回滚命令才不会再被掐断
+    if (canceled) opts.onCanceled?.()
+    // reason 来自 run()：`${message}失败：${detail}`，已经含「哪一步失败」，前面别再拼「失败：」，
+    // 否则界面出现「失败：启动…服务…失败：Job for docker.service failed…」这种重复前缀。
+    const rollback: string[] = [canceled ? '已取消' : reason]
+    // 失败原因立刻 emit 一行，用户不用等回滚命令全部跑完才看到「到底哪一步挂了」。
+    // 回滚本身继续往 rollback[] 里攒，最后 result.log 会带上完整前因后果。
+    if (!canceled) emit('rollback', reason)
+    emit('rollback', canceled ? '已取消，正在回滚已完成的改动…' : '安装失败，开始回滚…')
 
     // 取消不回滚已装好的系统文件：用户主动取消不应把半装状态留得更乱，
     // 但上传阶段的取消由 uploadLocal 抛 TransferCanceled，走同一条回滚路径更干净。
@@ -1042,7 +1339,7 @@ export async function installDocker(
     } catch (rbErr) {
       rollback.push(`回滚也失败：${rbErr instanceof Error ? rbErr.message : String(rbErr)}，请到服务器上手工处理`)
     }
-    return { ok: false, log: `${logs.join('\n')}\n${rollback.join('\n')}` }
+    return { ok: false, canceled, log: `${logs.join('\n')}\n${rollback.join('\n')}` }
   } finally {
     // 临时目录无论成功失败都清掉，不留 76MB 垃圾
     await exec(`rm -rf ${sq(remoteDir)}`).catch(() => {})

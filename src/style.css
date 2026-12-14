@@ -312,10 +312,41 @@ textarea {
   font-size: var(--icon-sm);
 }
 
+/* 弹窗统一在视口内居中：正文超高时由正文自己滚，不把滚动条顶到整个应用上。
+   最大化 / 最小化窗口有各自的定高布局，排除在外，别跟后面的 .max / .min 规则打架。 */
+.el-overlay > .el-overlay-dialog {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
 .el-dialog {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-dialog);
+}
+
+.el-dialog:not(.min) {
+  display: flex;
+  flex-direction: column;
+  margin: 0 auto !important;
+}
+
+.el-dialog:not(.max):not(.min) {
+  max-height: calc(100dvh - 48px);
+}
+
+.el-dialog:not(.max):not(.min) > .el-dialog__header,
+.el-dialog:not(.max):not(.min) > .el-dialog__footer {
+  flex: 0 0 auto;
+}
+
+.el-dialog:not(.max):not(.min) > .el-dialog__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .el-dialog__header {
@@ -326,6 +357,17 @@ textarea {
 
 .el-dialog__body {
   padding: 18px 20px;
+}
+
+/* 确认框同理：内容多的确认框也要在框内滚 */
+.el-message-box {
+  max-height: calc(100dvh - 48px);
+}
+
+.el-message-box__body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .el-input__wrapper,
@@ -613,9 +655,12 @@ textarea {
  * 容器日志走 `<pre>` 里的 span（DockerPanel）。切词只有一份
  * （`utils/log-format.ts`），配色也只有一份 —— 就这里。
  *
- * 只给四个色相：级别（红/黄/青）、地址（蓝）、数字（橙）、字符串（绿）。
- * 时间戳、PID、堆栈、缩进一律灰掉：它们是每行都有的"坐标"，
- * 一旦抢眼就等于没有重点；真正要一眼扫到的只有级别。
+ * 只给两个色相：错误（红）、警告（黄）—— 真正要一眼扫到的只有异常。
+ * 时间戳、PID、堆栈、缩进、info/debug 级别一律灰掉：它们是每行都有的"坐标"，
+ * 一旦抢眼就等于没有重点。
+ * 地址 / 数字 / 字符串 / JSON 键值**不再上色**（span 结构保留，搜索命中还要包 mark）：
+ * MyBatis 那种 SQL 日志每行都有一串数字和引号串，逐个上色就是满屏彩条，
+ * 越看越累；结构靠标点就够读，颜色只留给异常。
  * ==================================================================== */
 .lg-row {
   /* 容器日志里是 <pre> 的子元素，要撑成整行才能铺底色；
@@ -625,6 +670,7 @@ textarea {
   min-height: 1.55em;
 }
 
+/* 坐标类：灰掉，弱化 */
 .lg-ts,
 .lg-stack,
 .lg-pid,
@@ -632,30 +678,8 @@ textarea {
   color: #66768c;
 }
 
-.lg-host {
-  color: #93c5fd;
-}
-
-.lg-ip,
-.lg-url {
-  color: #7dd3fc;
-}
-
-.lg-num {
-  color: #fdba74;
-}
-
-.lg-str {
-  color: #9ae6b4;
-}
-
-.lg-key {
-  color: #a5b4fc;
-}
-
-.lg-kw {
-  color: #c4b5fd;
-}
+/* host / ip / url / num / str / key / kw 故意不设 color，继承正文色。
+   span 还在（切词和搜索命中都靠它），只是不再各自染色。 */
 
 .lg-lvl {
   font-weight: 600;
@@ -669,12 +693,11 @@ textarea {
   color: #fbbf24;
 }
 
-.lg-lvl-info {
-  color: #5eead4;
-}
-
+/* info / debug 是每行都有的常态级别，和坐标一起灰掉，不抢眼 */
+.lg-lvl-info,
 .lg-lvl-debug {
   color: #8fa3b8;
+  font-weight: 400;
 }
 
 /* 整行底色压到 10% 以下：再深一点，长日志里满屏红条反而不敢看 */
@@ -686,38 +709,14 @@ textarea {
   background: rgba(250, 204, 21, 0.07);
 }
 
-/* 浅色：同一组角色换一组深色值，白底上保证 ≥4.5:1 */
+/* 浅色：和深色同一收敛策略，白底上红/黄保证 ≥4.5:1 */
 html[data-theme='light'] .lg-ts,
 html[data-theme='light'] .lg-stack,
 html[data-theme='light'] .lg-pid,
 html[data-theme='light'] .lg-dim,
+html[data-theme='light'] .lg-lvl-info,
 html[data-theme='light'] .lg-lvl-debug {
   color: #6b7280;
-}
-
-html[data-theme='light'] .lg-host {
-  color: #2563eb;
-}
-
-html[data-theme='light'] .lg-ip,
-html[data-theme='light'] .lg-url {
-  color: #0369a1;
-}
-
-html[data-theme='light'] .lg-num {
-  color: #b45309;
-}
-
-html[data-theme='light'] .lg-str {
-  color: #15803d;
-}
-
-html[data-theme='light'] .lg-key {
-  color: #4338ca;
-}
-
-html[data-theme='light'] .lg-kw {
-  color: #6d28d9;
 }
 
 html[data-theme='light'] .lg-lvl-err {
@@ -726,10 +725,6 @@ html[data-theme='light'] .lg-lvl-err {
 
 html[data-theme='light'] .lg-lvl-warn {
   color: #a16207;
-}
-
-html[data-theme='light'] .lg-lvl-info {
-  color: #0f766e;
 }
 
 html[data-theme='light'] .lg-row-err {

@@ -206,7 +206,9 @@ async function apply() {
   >
     <div class="pm-path">
       <el-icon><Lock /></el-icon>
-      <span class="mono truncate" :title="path">{{ path }}</span>
+      <el-tooltip :content="path" placement="top" :show-after="400">
+        <span class="mono truncate">{{ path }}</span>
+      </el-tooltip>
       <el-tooltip content="重新读取服务器上的权限" placement="bottom" :show-after="400">
         <el-button text size="small" aria-label="重新读取权限" :icon="Refresh" :loading="loading" @click="load" />
       </el-tooltip>

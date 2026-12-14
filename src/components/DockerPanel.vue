@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   ArrowDown,
   ArrowRight,
@@ -26,6 +26,8 @@ import InstallDockerDialog from './InstallDockerDialog.vue'
 import ComposeExportDialog from './ComposeExportDialog.vue'
 import ComposeImportDialog from './ComposeImportDialog.vue'
 import WinControls from './WinControls.vue'
+import FileContextMenu from './FileContextMenu.vue'
+import type { MenuItem } from './FileContextMenu.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { Tab } from '../stores/app'
 import { cleanError } from '../stores/app'
@@ -72,6 +74,28 @@ usePaneBusy('docker', loading)
 const busy = ref('')
 const error = ref('')
 const loadedAt = ref(0)
+/**
+ * 每个子页是否「成功读到过一次」。区分三态的关键：
+ * - 没读到 + 失败 → 显示失败态 + 重试，绝不能显示「没有容器」冒充空数据；
+ * - 没读到 + 在读 → 显示加载中；
+ * - 读到过 + 当前为空 → 才是真的「没有容器」。
+ * 轮询静默刷新失败时不清这个标记：旧数据还在，列表继续显示，只在顶部提示刷新失败。
+ */
+const subLoaded = reactive<Record<TabKey, boolean>>({
+  containers: false,
+  images: false,
+  networks: false,
+  volumes: false,
+  overview: false
+})
+/** 静默加载（切页签/轮询）也要显示「加载中」，但不能动全局 loading（那是刷新按钮的 spinner） */
+const subLoading = reactive<Record<TabKey, boolean>>({
+  containers: false,
+  images: false,
+  networks: false,
+  volumes: false,
+  overview: false
+})
 
 /**
  * 引擎状态：页签常驻，所以先分清「没装」「装了但连不上」「正常」三种。
@@ -329,11 +353,17 @@ async function loadAll(quiet = false) {
   if (!sid) return
   if (!quiet) loading.value = true
   error.value = ''
+  const hadContainers = subLoaded.containers
+  const hadOverview = subLoaded.overview
+  subLoading.containers = !hadContainers
+  subLoading.overview = !hadOverview
   try {
     // 先认引擎：没装就停在安装引导，不去执行必然失败的那一串命令
     if (!(await probeEngine())) return
     overview.value = await window.api.docker.overview(sid)
+    subLoaded.overview = true
     containers.value = await window.api.docker.containers(sid)
+    subLoaded.containers = true
     void loadRegistryConfig()
     loadedAt.value = Date.now()
     // 其余子页按需加载，别在打开页面时就跑 5 条命令
@@ -342,8 +372,14 @@ async function loadAll(quiet = false) {
     if (props.tab.view === 'docker') startTimer()
   } catch (err) {
     error.value = cleanError(err)
+    // 从没读到过就保持未 loaded，界面显示失败态而不是「没有容器」；
+    // 读到过（静默刷新/重装后波动）则保留旧数据，只靠顶部 error 提示这次没刷到。
+    subLoaded.containers = hadContainers
+    subLoaded.overview = hadOverview
     if (!quiet) ElMessage.error(error.value)
   } finally {
+    subLoading.containers = false
+    subLoading.overview = false
     loading.value = false
   }
 }
@@ -351,6 +387,8 @@ async function loadAll(quiet = false) {
 async function loadSub(key: TabKey, force = false) {
   const sid = sessionId()
   if (!sid || engineState.value !== 'ready') return
+  // 只在没读到过时亮「加载中」；轮询刷新已有数据不显示转圈，避免每 5 秒闪一下
+  if (force && !subLoaded[key]) subLoading[key] = true
   try {
     if (key === 'containers') {
       containers.value = await window.api.docker.containers(sid)
@@ -366,9 +404,15 @@ async function loadSub(key: TabKey, force = false) {
       void loadRegistryConfig()
     }
     if (key !== 'overview') overview.value = await window.api.docker.overview(sid)
+    subLoaded[key] = true
+    subLoaded.overview = true
+    subLoading[key] = false
     if (force) loadedAt.value = Date.now()
   } catch (err) {
+    // force=切子页/手动触发，此时没读到就是没读到；轮询失败则保留已读标记
     error.value = cleanError(err)
+    if (force) subLoaded[key] = false
+    subLoading[key] = false
   }
 }
 
@@ -602,12 +646,20 @@ async function act(c: DockerContainer, action: 'start' | 'stop' | 'restart' | 'p
   }
 }
 
-/** 进容器：把 docker exec 写进当前会话的终端，比在对话框里做伪 TTY 稳 */
+/**
+ * 进容器：把 docker exec 写进当前会话的终端，比在对话框里做伪 TTY 稳。
+ *
+ * bash 优先 —— sh 在多数镜像里是 dash/busybox ash，没有 readline，Tab 补全目录名没反应；
+ * 容器外能补全是因为登录 shell 是 bash。原来的 `sh || bash` 里 sh 几乎总在，bash 永远轮不到。
+ * 用 if 探测而不是 `bash || sh`：bash 不存在时后者会先甩一行 "executable file not found"，
+ * 且用户正常 exit bash（非 0）会误触发 fallback 又进一次 sh。探测失败/无 shell 都走 sh。
+ */
 function openShell(c: DockerContainer) {
   const sid = sessionId()
   if (!sid) return
   const name = c.name.replace(/[^\w.@-]/g, '')
-  window.api.ssh.write(sid, `docker exec -it ${name} sh || docker exec -it ${name} bash\n`)
+  const cmd = `if docker exec ${name} sh -c 'command -v bash >/dev/null 2>&1'; then docker exec -it ${name} bash; else docker exec -it ${name} sh; fi`
+  window.api.ssh.write(sid, `${cmd}\n`)
   props.tab.view = 'terminal'
 }
 
@@ -650,60 +702,118 @@ const logHits = computed(() => {
 const logFormat = computed<LogFormat>(() => detectLogFormat(logLines.value))
 
 /**
- * 日志正文 → HTML：着色 + 搜索命中。
+ * 单行日志 → HTML：着色 + 搜索命中，一趟做完。
  *
  * 两件事必须在**同一趟**里做。先着色、再拿正则往字符串里插 <mark> 是不行的：
  * 命中会横跨两个着色分段（`07/Dec/2026` 被切成 07 / Dec / 2026），
  * 事后插标签会把 span 拆坏 —— 少了闭合标签，整页就崩在浏览器手里。
- * 所以先算出命中的字符区间，再拿区间去切每一个分段。
+ * 所以先算出命中的字符区间，再拿区间去切每一个分段。原文一个字都不能改。
  *
- * 原文一个字都不能改：出去的只是 span 壳，文字仍逐字符等于 logLines。
- * 「当前这一条」写成渲染状态而不是事后改 DOM 的 class：实时日志每来一块就整段
- * 重渲染，手工加的 class 会被冲掉（冒烟里就丢过）。命中序号跨行累计，
- * 才和 logHits / gotoHit 的下标对齐。
+ * 命中序号跨行累计，才和 logHits / gotoHit 的下标对齐；返回值里的 hits
+ * 是本行命中数，增量追加时据此接上后续行的序号。
  */
-const logMarkup = computed(() => {
+function renderLogLine(
+  line: string,
+  fmt: LogFormat,
+  needle: string,
+  hitBase: number,
+  hitIndex: number
+): { html: string; cls: string; hits: number } {
+  const lower = line.toLowerCase()
+  const ranges: Array<{ from: number; to: number; hit: number }> = []
+  let hitNo = hitBase
+  if (needle) {
+    let at = lower.indexOf(needle)
+    while (at >= 0) {
+      ranges.push({ from: at, to: at + needle.length, hit: hitNo })
+      hitNo += 1
+      at = lower.indexOf(needle, at + needle.length)
+    }
+  }
+
+  const wrap = (text: string, cls?: LogCls): string =>
+    cls
+      ? `<span class="lg-${cls.replace(/\s+/g, ' lg-')}">${escapeLogHtml(text)}</span>`
+      : escapeLogHtml(text)
+
+  let html = ''
+  let pos = 0
+  for (const part of tokenizeLogLine(line, fmt)) {
+    const from = pos
+    const to = pos + part.text.length
+    pos = to
+    let cursor = from
+    for (const r of ranges) {
+      if (r.to <= from || r.from >= to) continue
+      const a = Math.max(r.from, from)
+      const b = Math.min(r.to, to)
+      if (a > cursor) html += wrap(part.text.slice(cursor - from, a - from), part.cls)
+      const cur = r.hit === hitIndex ? ' current' : ''
+      html += `<mark class="log-hit${cur}">${escapeLogHtml(part.text.slice(a - from, b - from))}</mark>`
+      cursor = b
+    }
+    if (cursor < to) html += wrap(part.text.slice(cursor - from), part.cls)
+  }
+  return { html, cls: logRowLevel(line), hits: hitNo - hitBase }
+}
+
+type RenderedLogLine = { html: string; cls: string }
+
+/**
+ * 渲染结果手动维护而不是 computed —— 这是实时日志卡顿的根治点。
+ *
+ * 原来 `computed(() => logLines.map(render))` 依赖整个数组：日志流每推一块
+ * （每秒几十次）就把最多 2 万行全部重新切词、转义、拼 HTML，Vue 再把 2 万个
+ * v-html span 全 diff 一遍，日志越滚越卡。现在新行只渲染新行，旧行的 HTML
+ * 字符串和 DOM 节点都不动，Vue 的 keyed diff 只插入新增的 span。
+ */
+const logMarkup = ref<RenderedLogLine[]>([])
+let markupNeedle = ''
+let markupHitIndex = -1
+let markupFormat: LogFormat = 'plain'
+let markupHits = 0 // 已渲染行里的命中总数，增量行接着它编 hit 序号
+
+/** 全量重建：搜索词 / 当前命中 / 格式变了，或数据被整体替换、截断 */
+function rebuildMarkup() {
   const needle = logQuery.value.trim().toLowerCase()
-  let hitNo = 0
-  return logLines.value.map((line) => {
-    const lower = line.toLowerCase()
-    const ranges: Array<{ from: number; to: number; hit: number }> = []
-    if (needle) {
-      let at = lower.indexOf(needle)
-      while (at >= 0) {
-        ranges.push({ from: at, to: at + needle.length, hit: hitNo })
-        hitNo += 1
-        at = lower.indexOf(needle, at + needle.length)
-      }
-    }
+  const fmt = logFormat.value
+  const hi = logHitIndex.value
+  let n = 0
+  const rows: RenderedLogLine[] = []
+  for (const line of logLines.value) {
+    const r = renderLogLine(line, fmt, needle, n, hi)
+    rows.push({ html: r.html, cls: r.cls })
+    n += r.hits
+  }
+  logMarkup.value = rows
+  markupNeedle = needle
+  markupHitIndex = hi
+  markupFormat = fmt
+  markupHits = n
+}
 
-    const wrap = (text: string, cls?: LogCls): string =>
-      cls
-        ? `<span class="lg-${cls.replace(/\s+/g, ' lg-')}">${escapeLogHtml(text)}</span>`
-        : escapeLogHtml(text)
-
-    let html = ''
-    let pos = 0
-    for (const part of tokenizeLogLine(line, logFormat.value)) {
-      const from = pos
-      const to = pos + part.text.length
-      pos = to
-      let cursor = from
-      for (const r of ranges) {
-        if (r.to <= from || r.from >= to) continue
-        const a = Math.max(r.from, from)
-        const b = Math.min(r.to, to)
-        if (a > cursor) html += wrap(part.text.slice(cursor - from, a - from), part.cls)
-        const cur = r.hit === logHitIndex.value ? ' current' : ''
-        html += `<mark class="log-hit${cur}">${escapeLogHtml(part.text.slice(a - from, b - from))}</mark>`
-        cursor = b
-      }
-      if (cursor < to) html += wrap(part.text.slice(cursor - from), part.cls)
-    }
-
-    return { html, cls: logRowLevel(line) }
-  })
-})
+/** 增量追加：实时日志每来一块只渲染新行，旧行 DOM 不碰 */
+function appendMarkup(lines: string[]) {
+  if (!lines.length) return
+  const needle = logQuery.value.trim().toLowerCase()
+  const fmt = logFormat.value
+  const hi = logHitIndex.value
+  // 搜索条件或格式变了（低频）：旧行的 current / 着色作废，退回全量重建
+  if (needle !== markupNeedle || hi !== markupHitIndex || fmt !== markupFormat) {
+    rebuildMarkup()
+    return
+  }
+  let n = markupHits
+  const rows: RenderedLogLine[] = []
+  for (const line of lines) {
+    const r = renderLogLine(line, fmt, needle, n, hi)
+    rows.push({ html: r.html, cls: r.cls })
+    n += r.hits
+  }
+  // push 而非整体替换：让 Vue 只插入新 span
+  logMarkup.value.push(...rows)
+  markupHits = n
+}
 
 async function gotoHit(delta: number) {
   const hits = logHits.value
@@ -725,14 +835,18 @@ async function gotoHit(delta: number) {
 }
 
 watch(logQuery, (query) => {
-  // 换关键字后原来那条"当前命中"就没意义了；上面 computed 会跟着清掉 current
+  // 换关键字后原来那条"当前命中"就没意义了
   logHitIndex.value = -1
+  rebuildMarkup()
   if (searchTimer) window.clearTimeout(searchTimer)
   if (!query.trim()) return
   searchTimer = window.setTimeout(() => {
     void gotoHit(1)
   }, 150)
 })
+
+// 命中序号变化只影响那条 current 高亮：搜索是低频操作，全量重建可接受
+watch(logHitIndex, () => rebuildMarkup())
 
 const logTarget = ref<DockerContainer | null>(null)
 const logTail = ref(300)
@@ -849,6 +963,32 @@ async function copyText(text: string, tip: string) {
   }
 }
 
+/* ---- 列表单元格右键复制 ---- */
+/**
+ * 单元格里的文字多半被 truncate 截断、靠 tooltip 才看得到全文，
+ * 所以复制走剪贴板 API、传完整数据值，而不是读 DOM 上那段省略号文本。
+ */
+const cellMenu = reactive({ visible: false, x: 0, y: 0, text: '' })
+const cellMenuItems: MenuItem[] = [{ key: 'copy-cell', label: '复制单元格', icon: 'copy' }]
+
+function openCellMenu(ev: MouseEvent, value: unknown) {
+  const text = value == null ? '' : String(value)
+  if (!text) return
+  cellMenu.text = text
+  cellMenu.x = ev.clientX
+  cellMenu.y = ev.clientY
+  cellMenu.visible = true
+}
+
+function closeCellMenu() {
+  cellMenu.visible = false
+}
+
+function onCellMenuPick(key: string) {
+  if (key === 'copy-cell') void copyText(cellMenu.text, '已复制单元格')
+  closeCellMenu()
+}
+
 async function copyAllLogs() {
   await copyText(logText.value, '复制成功')
 }
@@ -917,7 +1057,7 @@ async function startLogFollow(tail: number, append: boolean) {
   if (!sid || !target || !logVisible.value) return
   stopLogFollow()
   if (!append) {
-    logLines.value = []
+    setLogLines([])
     logPending = ''
   }
   logLoading.value = true
@@ -932,7 +1072,7 @@ async function startLogFollow(tail: number, append: boolean) {
     logReconnects = 0
   } catch (err) {
     logStreamId = ''
-    logLines.value = [`读取日志失败：${cleanError(err)}`]
+    setLogLines([`读取日志失败：${cleanError(err)}`])
   } finally {
     logLoading.value = false
   }
@@ -954,11 +1094,23 @@ function stopLogFollow() {
   }
 }
 
+/** 整体替换日志（清空 / 重开流 / 静态快照 / 读失败）：低频，同步重建渲染结果 */
+function setLogLines(lines: string[]) {
+  logLines.value = lines
+  rebuildMarkup()
+}
+
 function pushLogLines(lines: string[]) {
   if (!lines.length) return
   logLines.value.push(...lines)
   // 弹窗开着几小时会攒到几万行，给个上限，超出丢最早的
-  if (logLines.value.length > 20000) logLines.value = logLines.value.slice(-20000)
+  if (logLines.value.length > 20000) {
+    logLines.value = logLines.value.slice(-20000)
+    // 丢头部会让每行下标错位，增量状态对不上了，退回全量重建（几小时才一次）
+    rebuildMarkup()
+  } else {
+    appendMarkup(lines)
+  }
   if (logPinned.value) void nextTick(scrollLogToBottom)
 }
 
@@ -1009,14 +1161,14 @@ function onLogState(p: DockerLogState) {
   if (!logVisible.value || !logLive.value || !logTarget.value) return
   logReconnects++
   if (logReconnects > 5) {
-    logLines.value.push(
+    pushLogLines([
       `—— 日志流已断开（${p.message || '容器停止或已删除'}），自动重连失败，请点「刷新」重试 ——`
-    )
+    ])
     logLive.value = false
     return
   }
   if (logReconnects === 1) {
-    logLines.value.push('—— 日志流断开（容器重启或已删除），正在自动重连… ——')
+    pushLogLines(['—— 日志流断开（容器重启或已删除），正在自动重连… ——'])
   }
   // 递增退避：1.7s / 2.2s / 2.7s…，给容器重启留出拉起时间
   logReconnectTimer = window.setTimeout(() => {
@@ -1038,9 +1190,9 @@ async function refreshLogs() {
   try {
     const raw = await window.api.docker.containerLogs(sid, target.name, logTail.value)
     if (logTarget.value?.name !== target.name) return
-    logLines.value = logSplit(raw)
+    setLogLines(logSplit(raw))
   } catch (err) {
-    logLines.value = [`读取日志失败：${cleanError(err)}`]
+    setLogLines([`读取日志失败：${cleanError(err)}`])
   } finally {
     logLoading.value = false
   }
@@ -1064,7 +1216,7 @@ async function openLogs(c: DockerContainer) {
 
 function onLogClosed() {
   stopLogFollow()
-  logLines.value = []
+  setLogLines([])
   logPending = ''
   logFrozenQueue = []
   logFrozen.value = false
@@ -1696,9 +1848,11 @@ function reload() {
     <template v-else>
       <!-- 顶部条：docker 版本 + 容器/镜像计数 + 刷新 -->
       <div class="dk-bar">
-      <span class="engine mono" :title="overview?.info.serverVersion || installedVersion || ''">
+      <el-tooltip :content="overview?.info.serverVersion || installedVersion || ''" placement="top" :show-after="400">
+        <span class="engine mono">
         Docker {{ overview?.info.serverVersion || installedVersion || '—' }}
-      </span>
+        </span>
+      </el-tooltip>
       <span class="chip on"><i />{{ runningCount }} 运行</span>
       <span v-if="pausedCount" class="chip warn">{{ pausedCount }} 暂停</span>
       <span class="chip off">{{ stoppedCount }} 停止</span>
@@ -1719,7 +1873,7 @@ function reload() {
           </ul>
           <p class="rt-p">回收方式：点下面「资源占用与可回收」里的清理按钮，或「一键清理」。</p>
           <p class="rt-p dim">
-            一键清理只含停止的容器 + 未使用镜像 + 构建缓存，<b>不含卷</b>；镜像那栏按共享层估算，实际释放量可能小于显示值。
+            一键清理只含停止的容器 + 未使用镜像 + 构建缓存，<b>不含卷</b>；实际释放量可能小于显示值。
           </p>
         </template>
         <span class="chip reclaim">
@@ -1810,8 +1964,16 @@ function reload() {
     </div>
 
     <div class="dk-body" :class="sub">
-      <!-- 加载中 -->
-      <div v-if="loading && !containers.length && !images.length" class="state">
+      <!-- 当前子页从没读到过：加载中显示转圈，失败显示失败态。
+           绝不能在这种状态下让下面的「没有容器」空态露出来 —— 那会把「没读到」说成「确实为空」。 -->
+      <div v-if="!subLoaded[sub] && error" class="state state-failed">
+        <el-icon><InfoFilled /></el-icon>
+        <p>没能读到 Docker 信息</p>
+        <p class="fail-reason mono">{{ error }}</p>
+        <el-button size="small" type="primary" plain @click="reload">重试</el-button>
+      </div>
+      <!-- 没读到且没报错：默认就是「还在等首次结果」，包括刚进页面 engineState 还是 unknown 的瞬间 -->
+      <div v-else-if="!subLoaded[sub]" class="state">
         <div class="spinner" />
         <p>正在读取 Docker 信息…</p>
       </div>
@@ -1829,18 +1991,26 @@ function reload() {
         </div>
         <div v-if="!filteredContainers.length" class="empty">没有容器</div>
         <div v-for="c in filteredContainers" :key="c.id" class="row" :data-compose="isCompose(c.labels) ? '1' : ''">
-          <span class="c-name">
+          <span class="c-name" @contextmenu.prevent="openCellMenu($event, c.name)">
             <el-icon class="row-ic" :class="stateClass(c.state)"><Box /></el-icon>
-            <span class="nm truncate" :title="c.name">{{ c.name }}</span>
+            <el-tooltip :content="c.name" placement="top" :show-after="400">
+              <span class="nm truncate">{{ c.name }}</span>
+            </el-tooltip>
             <span class="sid mono">{{ c.id.slice(0, 12) }}</span>
           </span>
-          <span class="c-image mono truncate" :title="c.image">{{ c.image }}</span>
-          <span class="c-state">
+          <el-tooltip :content="c.image" placement="top" :show-after="400">
+            <span class="c-image mono truncate" @contextmenu.prevent="openCellMenu($event, c.image)">{{ c.image }}</span>
+          </el-tooltip>
+          <span class="c-state" @contextmenu.prevent="openCellMenu($event, c.status || stateText(c.state))">
             <span class="pill" :class="stateClass(c.state)">{{ stateText(c.state) }}</span>
-            <span class="status-text truncate" :title="c.status">{{ c.status }}</span>
+            <el-tooltip :content="c.status" placement="top" :show-after="400">
+              <span class="status-text truncate">{{ c.status }}</span>
+            </el-tooltip>
           </span>
-          <span class="c-ports mono truncate" :title="c.ports">{{ shortPorts(c.ports) }}</span>
-          <span class="c-age">{{ c.runningFor || c.created }}</span>
+          <el-tooltip :content="c.ports" placement="top" :show-after="400">
+            <span class="c-ports mono truncate" @contextmenu.prevent="openCellMenu($event, c.ports)">{{ shortPorts(c.ports) }}</span>
+          </el-tooltip>
+          <span class="c-age" @contextmenu.prevent="openCellMenu($event, c.runningFor || c.created)">{{ c.runningFor || c.created }}</span>
           <!-- 重启策略本身就是一个入口：看一眼「这台会不会自己起来」，点一下就能改 -->
           <el-tooltip placement="top" :show-after="400" popper-class="pol-tip">
             <template #content>
@@ -1928,15 +2098,17 @@ function reload() {
         </div>
         <div v-if="!filteredImages.length" class="empty">没有镜像</div>
         <div v-for="img in filteredImages" :key="img.id + img.tag" class="row">
-          <span class="c-image-wide">
+          <span class="c-image-wide" @contextmenu.prevent="openCellMenu($event, `${img.repository}:${img.tag}`)">
             <el-icon class="row-ic"><Files /></el-icon>
-            <span class="nm truncate" :title="`${img.repository}:${img.tag}`">
+            <el-tooltip :content="`${img.repository}:${img.tag}`" placement="top" :show-after="400">
+              <span class="nm truncate">
               {{ img.repository }}<span class="tag">:{{ img.tag }}</span>
-            </span>
+              </span>
+            </el-tooltip>
           </span>
-          <span class="c-id mono truncate">{{ img.id }}</span>
-          <span class="c-size">{{ img.size }}</span>
-          <span class="c-age">{{ img.created }}</span>
+          <span class="c-id mono truncate" @contextmenu.prevent="openCellMenu($event, img.id)">{{ img.id }}</span>
+          <span class="c-size" @contextmenu.prevent="openCellMenu($event, img.size)">{{ img.size }}</span>
+          <span class="c-age" @contextmenu.prevent="openCellMenu($event, img.created)">{{ img.created }}</span>
           <span class="c-act">
             <el-tooltip
               :content="imageExporting(`${img.repository}:${img.tag}`) ? '导出中，可继续并行导出' : '导出镜像（可拿到别的机器导入）'"
@@ -1969,14 +2141,14 @@ function reload() {
         </div>
         <div v-if="!networks.length" class="empty">没有自定义网络</div>
         <div v-for="net in networks" :key="net.id" class="row">
-          <span class="c-name">
+          <span class="c-name" @contextmenu.prevent="openCellMenu($event, net.name)">
             <el-icon class="row-ic"><Grid /></el-icon>
             <span class="nm truncate">{{ net.name }}</span>
             <span v-if="net.internal" class="tag">internal</span>
           </span>
-          <span class="c-id mono truncate">{{ net.id.slice(0, 12) }}</span>
-          <span class="c-driver">{{ net.driver }}</span>
-          <span class="c-scope">{{ net.scope }}</span>
+          <span class="c-id mono truncate" @contextmenu.prevent="openCellMenu($event, net.id)">{{ net.id.slice(0, 12) }}</span>
+          <span class="c-driver" @contextmenu.prevent="openCellMenu($event, net.driver)">{{ net.driver }}</span>
+          <span class="c-scope" @contextmenu.prevent="openCellMenu($event, net.scope)">{{ net.scope }}</span>
           <span class="c-act">
             <el-tooltip content="删除网络" :show-after="400">
               <button class="op del" @click="removeNetwork(net)"><OpIcon name="remove" /></button>
@@ -1995,12 +2167,12 @@ function reload() {
         </div>
         <div v-if="!volumes.length" class="empty">没有卷</div>
         <div v-for="vol in volumes" :key="vol.name" class="row">
-          <span class="c-name">
+          <span class="c-name" @contextmenu.prevent="openCellMenu($event, vol.name)">
             <el-icon class="row-ic"><FolderOpened /></el-icon>
             <span class="nm truncate">{{ vol.name }}</span>
           </span>
-          <span class="c-driver">{{ vol.driver }}</span>
-          <span class="c-scope">{{ vol.scope }}</span>
+          <span class="c-driver" @contextmenu.prevent="openCellMenu($event, vol.driver)">{{ vol.driver }}</span>
+          <span class="c-scope" @contextmenu.prevent="openCellMenu($event, vol.scope)">{{ vol.scope }}</span>
           <span class="c-act">
             <el-tooltip content="删除卷" :show-after="400">
               <button class="op del" @click="removeVolume(vol)"><OpIcon name="remove" /></button>
@@ -2037,12 +2209,16 @@ function reload() {
             <div class="kv"><span class="k">存储驱动</span><span class="v mono">{{ overview?.info.driver || '—' }}</span></div>
             <div class="kv">
               <span class="k">数据目录</span>
-              <span class="v mono truncate" :title="overview?.info.rootDir">{{ overview?.info.rootDir || '—' }}</span>
+              <el-tooltip :content="overview?.info.rootDir" placement="top" :show-after="400">
+                <span class="v mono truncate">{{ overview?.info.rootDir || '—' }}</span>
+              </el-tooltip>
               <button class="kv-act" :disabled="!sessionId()" @click="dataRootVisible = true">修改</button>
             </div>
             <div class="kv registry-config">
               <span class="k">仓库配置</span>
-              <span class="v mono truncate" :title="registrySummaryDetail">{{ registrySummary }}</span>
+              <el-tooltip :content="registrySummaryDetail" placement="top" :show-after="400">
+                <span class="v mono truncate">{{ registrySummary }}</span>
+              </el-tooltip>
               <button class="kv-act" :disabled="!sessionId()" @click="registryVisible = true">修改</button>
             </div>
             <div class="kv"><span class="k">CPU / 内存</span><span class="v">{{ overview?.info.cpus || 0 }} 核 / {{ gb(overview?.info.memoryTotal || 0) }}</span></div>
@@ -2070,11 +2246,11 @@ function reload() {
               </el-tooltip>
             </div>
             <div v-for="row in overview?.df ?? []" :key="row.type" class="df-row">
-              <span class="df-type">{{ dfLabel(row.type) }}</span>
-              <span class="df-num">{{ row.total }}</span>
-              <span class="df-num">{{ row.active }}</span>
-              <span class="df-size mono">{{ row.size }}</span>
-              <span class="df-size mono reclaim">{{ row.reclaimable }}</span>
+              <span class="df-type" @contextmenu.prevent="openCellMenu($event, dfLabel(row.type))">{{ dfLabel(row.type) }}</span>
+              <span class="df-num" @contextmenu.prevent="openCellMenu($event, row.total)">{{ row.total }}</span>
+              <span class="df-num" @contextmenu.prevent="openCellMenu($event, row.active)">{{ row.active }}</span>
+              <span class="df-size mono" @contextmenu.prevent="openCellMenu($event, row.size)">{{ row.size }}</span>
+              <span class="df-size mono reclaim" @contextmenu.prevent="openCellMenu($event, row.reclaimable)">{{ row.reclaimable }}</span>
             </div>
             <div class="prune-row">
               <el-button size="small" :loading="busy === 'prune-container'" @click="prune('container')">
@@ -2127,11 +2303,13 @@ function reload() {
                     <el-icon><ArrowRight /></el-icon>
                   </button>
                 </el-tooltip>
-                <span class="nm mono">{{ p.name }}</span>
-                <span class="pill" :class="p.status.includes('running') ? 'on' : 'off'">
+                <span class="nm mono" @contextmenu.prevent="openCellMenu($event, p.name)">{{ p.name }}</span>
+                <span class="pill" :class="p.status.includes('running') ? 'on' : 'off'" @contextmenu.prevent="openCellMenu($event, composeStatus(p.status))">
                   {{ composeStatus(p.status) }}
                 </span>
-                <span class="path mono truncate" :title="p.configFiles">{{ p.configFiles }}</span>
+                <el-tooltip :content="p.configFiles" placement="top" :show-after="400">
+                  <span class="path mono truncate" @contextmenu.prevent="openCellMenu($event, p.configFiles)">{{ p.configFiles }}</span>
+                </el-tooltip>
                 <span class="cmp-ops">
                   <el-icon v-if="busy === `compose-${p.name}`" class="spin"><Loading /></el-icon>
                   <template v-else>
@@ -2187,14 +2365,20 @@ function reload() {
                   这个项目下没有找到容器（已经 down 掉了？）
                 </div>
                 <div v-for="c in composeSvcs[p.name] ?? []" :key="c.id" class="csvc">
-                  <span class="csvc-nm mono truncate" :title="c.name">
+                  <el-tooltip :content="c.name" placement="top" :show-after="400">
+                    <span class="csvc-nm mono truncate" @contextmenu.prevent="openCellMenu($event, c.name)">
                     {{ composeServiceName(c) }}
-                  </span>
-                  <span class="pill" :class="c.state === 'running' ? 'on' : 'off'">
+                    </span>
+                  </el-tooltip>
+                  <span class="pill" :class="c.state === 'running' ? 'on' : 'off'" @contextmenu.prevent="openCellMenu($event, c.state || '未知')">
                     {{ c.state === 'running' ? '运行中' : c.state || '未知' }}
                   </span>
-                  <span class="csvc-meta mono truncate" :title="c.image">{{ c.image }}</span>
-                  <span class="csvc-meta port mono truncate" :title="c.ports">{{ c.ports || '—' }}</span>
+                  <el-tooltip :content="c.image" placement="top" :show-after="400">
+                    <span class="csvc-meta mono truncate" @contextmenu.prevent="openCellMenu($event, c.image)">{{ c.image }}</span>
+                  </el-tooltip>
+                  <el-tooltip :content="c.ports" placement="top" :show-after="400">
+                    <span class="csvc-meta port mono truncate" @contextmenu.prevent="openCellMenu($event, c.ports)">{{ c.ports || '—' }}</span>
+                  </el-tooltip>
                   <span class="csvc-ops">
                     <el-tooltip content="日志" :show-after="400">
                       <button class="op" @click="openLogs(c)"><OpIcon name="logs" /></button>
@@ -2249,9 +2433,11 @@ function reload() {
           <span class="log-badge">容器</span>
           <!-- 收起成小条后只剩名字分不清是「日志」还是别的窗口，留个盒子图形 -->
           <el-icon v-if="logWin.mode === 'min'" class="min-ico"><Box /></el-icon>
-          <span class="log-name mono truncate" :title="logTarget?.name ?? ''">
+          <el-tooltip :content="logTarget?.name ?? ''" placement="top" :show-after="400">
+            <span class="log-name mono truncate">
             {{ logTarget?.name || '容器日志' }}
-          </span>
+            </span>
+          </el-tooltip>
           <span class="log-tag">日志</span>
           <WinControls
             :maximized="logWin.mode === 'max'"
@@ -2486,6 +2672,16 @@ function reload() {
       :session-id="sessionId()"
       :local-path="composeImportPath"
       @imported="reload"
+    />
+
+    <!-- 列表单元格右键：复制该单元格的完整值（截断显示的也能拿到全文） -->
+    <FileContextMenu
+      :visible="cellMenu.visible"
+      :x="cellMenu.x"
+      :y="cellMenu.y"
+      :items="cellMenuItems"
+      @pick="onCellMenuPick"
+      @close="closeCellMenu"
     />
   </div>
 </template>
@@ -3149,6 +3345,24 @@ html[data-theme='light'] .row .c-pol.warn {
   border: 2px solid rgba(45, 212, 191, 0.18);
   border-top-color: var(--accent);
   animation: rot 0.8s linear infinite;
+}
+/* 读取失败态：和「确实没有容器」分开。err-bar 已在上方给过原因，这里给一句人话 + 重试 */
+.state-failed {
+  color: var(--text-2);
+}
+.state-failed > .el-icon {
+  font-size: 24px;
+  color: var(--danger);
+}
+.state-failed p {
+  margin: 0;
+}
+.fail-reason {
+  max-width: min(520px, 90%);
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.5;
+  word-break: break-all;
 }
 
 /* 概览 */
