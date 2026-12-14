@@ -6,8 +6,10 @@ import {
   dialog,
   ipcMain,
   Menu,
+  nativeImage,
   nativeTheme,
-  shell
+  shell,
+  Tray
 } from 'electron'
 import type { MenuItemConstructorOptions } from 'electron'
 import path from 'node:path'
@@ -176,6 +178,13 @@ const isDev = !!process.env.VITE_DEV_SERVER_URL
 const store = new ConfigStore()
 
 let mainWindow: BrowserWindow | null = null
+/**
+ * 是否处于「真退出」流程。点标题栏 X 只隐藏到托盘，不算退出；
+ * 只有托盘菜单「退出」、before-quit（Cmd+Q / 系统关机等）才置 true。
+ * close 事件据此决定是 preventDefault+hide 还是放行销毁窗口。
+ */
+let isQuitting = false
+let tray: Tray | null = null
 /** 最近一次 sftp:list 的会话 id，仅冒烟模式使假进度用 */
 let lastSessionId = ''
 /** 最近弹出的右键菜单：冒烟核对弹了哪些项，也用来强行关掉 */
@@ -278,6 +287,57 @@ function setupAppMenu(): void {
 }
 
 /**
+ * 系统托盘：让关闭窗口等于「隐藏到托盘」，应用继续在后台常驻。
+ * Windows 托盘图标区小（16~20px），直接用 256 的 png 会被压糊；用 nativeImage
+ * 生成后让系统自行缩放。macOS 没有传统「右下角托盘」，但菜单栏图标同样可用，
+ * 用模板图标（template）跟随系统明暗主题。
+ */
+function createTray(): void {
+  // 冒烟是无界面自动化，建托盘没意义还可能因无桌面环境抛错
+  if (process.env.THSHELL_SMOKE) return
+  try {
+    const iconPath = path.join(__dirname, '../resources/icon.png')
+    const image = fs.existsSync(iconPath) ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty()
+    if (process.platform === 'darwin' && !image.isEmpty()) image.setTemplateImage(true)
+
+    const next = new Tray(image)
+    next.setToolTip('ThShell')
+    next.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: '显示主窗口', click: showWindow },
+        { type: 'separator' },
+        { label: '退出 ThShell', click: quitFromTray }
+      ])
+    )
+    // Windows / Linux 单击托盘图标唤出窗口；macOS 统一走点击菜单
+    if (process.platform !== 'darwin') next.on('click', showWindow)
+    next.on('double-click', showWindow)
+    tray = next
+  } catch (err) {
+    // 某些无托盘实现的 Linux 桌面 new Tray 会抛错；没托盘就退回「关闭即退出」
+    console.warn('[tray] 系统托盘不可用，关闭窗口将直接退出：', err)
+    tray = null
+  }
+}
+
+/** 从托盘把窗口唤回：隐藏或最小化都能恢复 */
+function showWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+
+/** 托盘菜单的退出：打开发行旗标，让 close 事件放行、正常走清理流程 */
+function quitFromTray(): void {
+  isQuitting = true
+  app.quit()
+}
+
+/**
  * 右键菜单模板。
  *
  * 应用菜单被摘掉了（见 setupAppMenu），`pre` 里选中的日志没有系统菜单可点，
@@ -345,6 +405,16 @@ function createWindow(): void {
   })
 
   mainWindow.once('ready-to-show', () => mainWindow?.show())
+
+  // 点标题栏 X / app:close 不退出，改成藏到托盘；真正的退出走托盘菜单的「退出」
+  // 或 before-quit（Cmd+Q、系统关机）。冒烟用 app.exit(0) 硬退，不走这里；
+  // 但留个 THSHELL_SMOKE 放行口，免得哪天冒烟改用 close() 时被隐藏、进程退不掉。
+  mainWindow.on('close', (event) => {
+    // 没有托盘可用时放行真退出，避免把用户锁在一个唤不回来的隐藏窗口里
+    if (isQuitting || !tray || process.env.THSHELL_SMOKE) return
+    event.preventDefault()
+    mainWindow?.hide()
+  })
 
   // 菜单摘掉后，Reload / DevTools 的快捷键一并消失（它们本来挂在菜单项上）。
   // 开发时还要用，所以自己接回来：F12 或 Ctrl+Shift+I 开关开发者工具。
@@ -10847,10 +10917,8 @@ if (!gotLock) {
   app.quit()
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore()
-      mainWindow.focus()
-    }
+    // 二次启动要把藏进托盘的窗口唤回，而不是只 focus 一个隐藏的窗口
+    showWindow()
   })
 
   app.whenReady().then(() => {
@@ -10858,9 +10926,11 @@ if (!gotLock) {
     setupAppMenu()
     registerIpc()
     createWindow()
+    createTray()
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow()
+      // macOS 点 Dock 图标 / Windows 任务栏恢复：窗口在就唤回，不在就重建
+      showWindow()
     })
   })
 }
@@ -10873,6 +10943,8 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', () => {
+  // 系统级退出（任务管理器结束、注销等）也走这里，打开发行旗标让 close 放行
+  isQuitting = true
   ssh.disconnectAll()
   localShell.closeAll()
 })

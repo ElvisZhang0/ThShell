@@ -58,6 +58,13 @@ export function mergeStepLog(
 }
 
 /**
+ * installer 的失败原因统一是 `${行动}失败${detail ? '：'+detail : ''}`（见 docker-installer.ts 的 run / downloadWithProgress）。
+ * 用「失败」紧跟冒号来认它，正好避开「安装失败，开始回滚…」这种过程说明 ——
+ * 后者只是告诉你进入收尾，不是又出了一个新错，不该跟真正的失败原因一起标红。
+ */
+const FAILURE_REASON = /失败[:：]/
+
+/**
  * 把一次流程的最终结果并进日志：失败原因作为最后几行、整行标红。
  *
  * 曾经是日志下面单开一块「安装失败：xxx」的红框，两块内容说的是一件事，
@@ -80,16 +87,22 @@ export function finishStepLog(
   // 日志里存的是最初 0% 那句），按内容比对永远对不上，会把旧步骤又红着追加一遍。
   // 所以：带前缀的一律跳过，只补不带前缀的失败原因 / 回滚结果 / 预检说明。
   const seen = new Set(lines.map((l) => l.message.trim()))
-  const extra: string[] = []
+  const extra: FlowLogLine[] = []
   for (const raw of (result.log || '').split('\n')) {
     const s = raw.trim()
     if (!s || /^\[[^\]]*\]/.test(s)) continue
     if (!seen.has(s)) {
-      extra.push(s)
+      // 只有「xx失败：原因」这种才标红；「安装失败，开始回滚…」「已移除本次新建的
+      // daemon.json」是回滚收尾记录，不是新的失败，跟着一起红会淹没真正的原因行。
+      extra.push({ message: s, error: FAILURE_REASON.test(s) })
       seen.add(s) // result.log 自身可能有重复行，只留第一条
     }
   }
-  return [...lines, ...extra.map((message) => ({ message, error: true }))]
+  // 失败原因行来自 onStep，早在 lines 里了，得在这里补上标红，不能只靠 result.log 那几行
+  return [
+    ...lines.map((l) => (FAILURE_REASON.test(l.message) ? { ...l, error: true } : l)),
+    ...extra
+  ]
 }
 </script>
 
