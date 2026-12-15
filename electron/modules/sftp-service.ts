@@ -146,37 +146,125 @@ export function renameRemote(sftp: SFTPWrapper, oldPath: string, newPath: string
   })
 }
 
-/** 递归删除：SFTP 的 rmdir 只删空目录，所以自己往下走一层 */
+/** exec 回调用的最小形状，避免 sftp-service 反向依赖 ssh-manager */
+type RemoteExec = (command: string) => Promise<{ code: number; stdout: string; stderr: string }>
+
+/**
+ * 有界并发闸门：SFTP 每条 unlink/rmdir 是一次网络往返，串行删大目录就是
+ * 「文件数 × RTT」。8 路并发把往返重叠起来，又不至于把 SSH 通道压爆。
+ * 只包住单条底层操作，不包递归调用 —— 否则子目录占着名额等子操作，会死锁。
+ */
+class Semaphore {
+  private active = 0
+  private waiters: Array<() => void> = []
+  constructor(private readonly limit: number) {}
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve) => this.waiters.push(resolve))
+    }
+    this.active++
+    try {
+      return await fn()
+    } finally {
+      this.active--
+      this.waiters.shift()?.()
+    }
+  }
+}
+
+/**
+ * 删除远端文件/目录，两条路径按可用性自动选：
+ *   1. 目录：优先服务端 `rm -rf` —— 一条命令在服务器上本地跑完，几万文件也只是
+ *      一次往返；exec 被禁、rm 被限或删到一半报权限错，都回退到路径 2。
+ *      不先探测再删：探测也是一次往返，而且「能跑命令」不等于「能删这个路径」，
+ *      直接试、失败就退更准也更省。
+ *   2. 回退 SFTP 递归：rmdir 只删空目录，自己往下走一层，用闸门并发删叶子。
+ *
+ * 单文件不值得多一次 exec 往返，直接 unlink（本来就只是一次往返）。
+ *
+ * onProgress 是「被删掉的条目数」；回退路径按 80ms 节流上报，避免几千次 IPC
+ * 把渲染进程冲垮。exec 路径一次完成，只报一次收尾计数。
+ */
 export async function removeRemote(
   sftp: SFTPWrapper,
   remotePath: string,
-  isDir: boolean
+  isDir: boolean,
+  onProgress?: (count: number) => void,
+  exec?: RemoteExec
 ): Promise<void> {
   if (!isDir) {
-    await new Promise<void>((resolve, reject) => {
-      sftp.unlink(remotePath, (err) =>
-        err ? reject(new Error(translateSftpError(err, remotePath))) : resolve()
-      )
-    })
+    await unlinkOne(sftp, remotePath)
+    onProgress?.(1)
     return
   }
-  const children = await listRemote(sftp, remotePath)
-  for (const child of children) {
-    if (child.isDir && !child.isSymlink) {
-      await removeRemote(sftp, child.path, true)
-    } else {
-      await new Promise<void>((resolve, reject) => {
-        sftp.unlink(child.path, (err) =>
-          err ? reject(new Error(translateSftpError(err, child.path))) : resolve()
-        )
-      })
+
+  if (exec) {
+    try {
+      // -- 防路径以 - 开头被当参数；shellQuote 防空格/引号/$ 被 shell 展开
+      const res = await exec(`rm -rf -- ${shellQuote(remotePath)}`)
+      if (res.code === 0) {
+        onProgress?.(1)
+        return
+      }
+      // code 非 0：rm 被禁 / 权限不足 / 部分失败 —— 落到下面的并发递归接着删
+    } catch {
+      // exec 通道不可用（受限账号只开了 SFTP）—— 同样落到并发递归
     }
   }
-  await new Promise<void>((resolve, reject) => {
+
+  let removed = 0
+  let lastReport = 0
+  const tick = () => {
+    removed++
+    const now = Date.now()
+    if (onProgress && now - lastReport >= 80) {
+      lastReport = now
+      onProgress(removed)
+    }
+  }
+  await removeRemoteConcurrent(sftp, remotePath, tick, new Semaphore(8))
+  // 收尾补一次，保证最终计数不是被节流丢掉的旧值
+  if (onProgress) onProgress(removed)
+}
+
+function unlinkOne(sftp: SFTPWrapper, remotePath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    sftp.unlink(remotePath, (err) =>
+      err ? reject(new Error(translateSftpError(err, remotePath))) : resolve()
+    )
+  })
+}
+
+function rmdirOne(sftp: SFTPWrapper, remotePath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
     sftp.rmdir(remotePath, (err) =>
       err ? reject(new Error(translateSftpError(err, remotePath))) : resolve()
     )
   })
+}
+
+async function removeRemoteConcurrent(
+  sftp: SFTPWrapper,
+  remotePath: string,
+  tick: () => void,
+  gate: Semaphore
+): Promise<void> {
+  const children = await gate.run(() => listRemote(sftp, remotePath))
+  // 子树并发推进；每棵子目录内部再按自己的 children 并发，闸门管住全局在途数
+  await Promise.all(
+    children.map((child) =>
+      (async () => {
+        if (child.isDir && !child.isSymlink) {
+          await removeRemoteConcurrent(sftp, child.path, tick, gate)
+        } else {
+          await gate.run(() => unlinkOne(sftp, child.path))
+          tick()
+        }
+      })()
+    )
+  )
+  await gate.run(() => rmdirOne(sftp, remotePath))
+  tick()
 }
 
 export function readRemoteFile(

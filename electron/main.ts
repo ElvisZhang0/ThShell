@@ -143,6 +143,7 @@ import {
 } from './modules/transfer-log'
 import { exportImageStream, importImageStream, inspectImageArchive } from './modules/image-stream'
 import {
+  dirSizeLocal,
   isLocalWritable,
   listLocal,
   localDrives,
@@ -5932,6 +5933,49 @@ function createWindow(): void {
         const gone = (await js(`!document.querySelector('.preview-dialog')`)) as boolean
         push('关闭键真的关掉了', gone)
 
+        /* 多选：本地栏 Ctrl+A 全选、普通点击单选、Ctrl 点击切换、Shift 连选。
+           focusSide 跟着最后一次点击走，所以先点本地栏一行再按键，确保作用在本地。 */
+        const paneRows = (await js(`(() => {
+          const pane = document.querySelectorAll('.fm .pane')[0]
+          const all = [...(pane?.querySelectorAll('.rows .row') || [])]
+          all[0]?.click()
+          return all.length
+        })()`)) as number
+
+        // Ctrl+A：全选 + 不把界面文字选进去（preventDefault）
+        await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true, cancelable: true }))`)
+        await wait(250)
+        const selAll = (await js(`(() => {
+          const pane = document.querySelectorAll('.fm .pane')[0]
+          return {
+            n: pane?.querySelectorAll('.rows .row.selected').length || 0,
+            textLen: window.getSelection()?.toString().length || 0
+          }
+        })()`)) as { n: number; textLen: number }
+        push('Ctrl+A 全选当前栏文件', paneRows > 1 && selAll.n === paneRows, `${selAll.n}/${paneRows}`)
+        push('Ctrl+A 不选中界面文字', selAll.textLen === 0, `选区 ${selAll.textLen} 字`)
+
+        // 普通点击：回到单选
+        await js(`document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row')[0]?.click()`)
+        await wait(200)
+        const selOne = (await js(`document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row.selected').length || 0`)) as number
+        push('普通点击回到单选', selOne === 1, `${selOne} 项`)
+
+        // Ctrl+点击：加选一项，再点一次取消
+        await js(`(() => {
+          const rows = document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row') || []
+          rows[1]?.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }))
+        })()`)
+        await wait(200)
+        const selTwo = (await js(`document.querySelectorAll('.fm .pane')[0]?.querySelectorAll('.rows .row.selected').length || 0`)) as number
+        push('Ctrl+点击加选', selTwo === 2, `${selTwo} 项`)
+
+        // 批量复制：选中 2 项后 Ctrl+C，剪贴板文案应是「已复制 2 项」
+        await js(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, bubbles: true, cancelable: true }))`)
+        await wait(300)
+        const multiHint = (await js(`document.querySelector('.el-message')?.textContent || ''`)) as string
+        push('批量复制提示项数', multiHint.includes('2 项'), multiHint.trim())
+
         let failed = 0
         for (const [name, ok, detail] of checks) {
           if (!ok) failed += 1
@@ -6760,6 +6804,7 @@ function createWindow(): void {
           'NAME="sdb" PATH="/dev/sdb" SIZE="500G" TYPE="disk" FSTYPE="" MOUNTPOINT="" LABEL="" MODEL="DATA"',
           'NAME="sdb1" PATH="/dev/sdb1" SIZE="492G" TYPE="part" FSTYPE="xfs" MOUNTPOINT="" LABEL="data" MODEL=""',
           'NAME="sdb2" PATH="/dev/sdb2" SIZE="8G" TYPE="part" FSTYPE="swap" MOUNTPOINT="[SWAP]" LABEL="" MODEL=""',
+          'NAME="vda2" PATH="/dev/vda2" SIZE="49G" TYPE="part" FSTYPE="LVM2_member" MOUNTPOINT="" LABEL="" MODEL=""',
           'NAME="sr0" PATH="/dev/sr0" SIZE="1024M" TYPE="rom" FSTYPE="" MOUNTPOINT="" LABEL="" MODEL=""',
           'NAME="loop0" PATH="/dev/loop0" SIZE="56M" TYPE="loop" FSTYPE="squashfs" MOUNTPOINT="/snap/core/1" LABEL="" MODEL=""'
         ].join('\n')
@@ -6768,10 +6813,11 @@ function createWindow(): void {
           stdout: `@@LSBLK@@\n${lsblkCanned}\n@@FSTAB@@\n`,
           stderr: ''
         }))
-        checks.push(['未挂载磁盘：只留未挂载分区', umDisks.length === 3, umDisks.map((d) => d.path).join(',')])
+        checks.push(['未挂载磁盘：只留未挂载分区', umDisks.length === 4, umDisks.map((d) => d.path).join(',')])
         checks.push(['未挂载磁盘：带文件系统的可挂', umDisks.some((d) => d.path === '/dev/sdb1' && d.fstype === 'xfs'), ''])
         checks.push(['未挂载磁盘：空文件系统标出来', umDisks.some((d) => d.path === '/dev/sda1' && !d.fstype), ''])
-        checks.push(['未挂载磁盘：swap 分区单独标记', umDisks.some((d) => d.path === '/dev/sdb2' && d.isSwap), ''])
+        checks.push(['未挂载磁盘：swap 单独标记（前端归到系统占用）', umDisks.some((d) => d.path === '/dev/sdb2' && d.isSwap), ''])
+        checks.push(['未挂载磁盘：LVM 成员标记（前端归到系统占用）', umDisks.some((d) => d.path === '/dev/vda2' && d.isLvmMember), ''])
         checks.push(['未挂载磁盘：不列整盘', !umDisks.some((d) => d.path === '/dev/sdb'), ''])
         checks.push(['未挂载磁盘：不列 loop / 光驱', !umDisks.some((d) => /loop|sr0/.test(d.path)), ''])
 
@@ -11700,10 +11746,23 @@ function registerIpc(): void {
     const sftp = await ssh.getSftp(sessionId)
     await mkdirRemote(sftp, remotePath)
   })
-  register('sftp:remove', async (sessionId: string, remotePath: string, isDir: boolean) => {
-    const sftp = await ssh.getSftp(sessionId)
-    await removeRemote(sftp, remotePath, isDir)
-  })
+  register(
+    'sftp:remove',
+    async (sessionId: string, remotePath: string, isDir: boolean, batchId?: string) => {
+      const sftp = await ssh.getSftp(sessionId)
+      await removeRemote(
+        sftp,
+        remotePath,
+        isDir,
+        () => {
+          // 发「删掉了 1 个」的增量信号，前端按 batchId 累加。
+          // 一批可能删多个顶层目标，各自从 0 数，累加才能反映整批进度。
+          if (batchId) safeSend('sftp:remove-progress', { batchId, count: 1 })
+        },
+        (command) => ssh.exec(sessionId, command)
+      )
+    }
+  )
   register('sftp:rename', async (sessionId: string, oldPath: string, newPath: string) => {
     const sftp = await ssh.getSftp(sessionId)
     await renameRemote(sftp, oldPath, newPath)
@@ -11772,6 +11831,7 @@ function registerIpc(): void {
   // ---------- 本地文件 ----------
   register('local:home', () => localHome())
   register('local:list', (dirPath: string) => listLocal(dirPath))
+  register('local:dirSize', (dirPath: string) => dirSizeLocal(dirPath))
   register('local:mkdir', (dirPath: string) => mkdirLocal(dirPath))
   register('local:remove', (targetPath: string) => removeLocal(targetPath))
   register('local:rename', (oldPath: string, newPath: string) => renameLocal(oldPath, newPath))

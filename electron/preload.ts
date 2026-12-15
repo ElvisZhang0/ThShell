@@ -116,8 +116,10 @@ const api: ThShellApi = {
     uploadDir: (sessionId, localDir, remotePath) =>
       ipcRenderer.invoke('sftp:uploadDir', sessionId, localDir, remotePath),
     mkdir: (sessionId, remotePath) => ipcRenderer.invoke('sftp:mkdir', sessionId, remotePath),
-    remove: (sessionId, remotePath, isDir) =>
-      ipcRenderer.invoke('sftp:remove', sessionId, remotePath, isDir),
+    remove: (sessionId, remotePath, isDir, batchId?) =>
+      ipcRenderer.invoke('sftp:remove', sessionId, remotePath, isDir, batchId),
+    onRemoveProgress: (cb: (p: { batchId: string; count: number }) => void) =>
+      subscribe('sftp:remove-progress', cb),
     rename: (sessionId, oldPath, newPath) =>
       ipcRenderer.invoke('sftp:rename', sessionId, oldPath, newPath),
     readFile: (sessionId, remotePath) => ipcRenderer.invoke('sftp:readFile', sessionId, remotePath),
@@ -160,6 +162,7 @@ const api: ThShellApi = {
   local: {
     home: () => ipcRenderer.invoke('local:home'),
     list: (dirPath: string) => ipcRenderer.invoke('local:list', dirPath),
+    dirSize: (dirPath: string) => ipcRenderer.invoke('local:dirSize', dirPath),
     mkdir: (dirPath: string) => ipcRenderer.invoke('local:mkdir', dirPath),
     remove: (targetPath: string) => ipcRenderer.invoke('local:remove', targetPath),
     rename: (oldPath: string, newPath: string) =>

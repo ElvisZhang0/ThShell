@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   ArrowLeft,
   CaretBottom,
@@ -10,6 +10,7 @@ import {
   FolderAdd,
   FolderOpened,
   InfoFilled,
+  Loading,
   Monitor,
   Refresh,
   Tickets,
@@ -66,9 +67,115 @@ const localEntries = ref<FileEntry[]>([])
 const remoteEntries = ref<FileEntry[]>([])
 const localSelected = ref<FileEntry | null>(null)
 const remoteSelected = ref<FileEntry | null>(null)
+/**
+ * 多选：按 path 记选中项。localSelected / remoteSelected 仍保留为「锚点」，
+ * 打开文件/重命名/属性这类单操作继续用锚点（右键哪一项就作用于哪一项），
+ * 复制/剪切/删除则走集合——这样一个列表里能 Ctrl+A 全选后批量处理。
+ */
+const localSelectedPaths = ref<Set<string>>(new Set())
+const remoteSelectedPaths = ref<Set<string>>(new Set())
 const loadingLocal = ref(false)
 const loadingRemote = ref(false)
 usePaneBusy('files', loadingLocal, loadingRemote)
+
+/**
+ * 删除中的即时反馈：确认后立刻把目标行从列表摘掉（乐观移除），同时挂一个进度条。
+ * 远程递归删除由主进程逐项推 count；本地走系统回收站是一次调用，只有顶层项数。
+ * 任一目标失败就整批重新 load 回滚 —— 宁可列表闪一下，也不能让用户以为删掉了其实还在。
+ */
+interface DeleteProgress {
+  label: string
+  count: number
+}
+const deletingLocal = ref<DeleteProgress | null>(null)
+const deletingRemote = ref<DeleteProgress | null>(null)
+let removeSeq = 0
+/** 当前正在删除的远程批次号；进度事件只认它，防止上一次删除的迟到事件串台 */
+let activeRemoveBatch = ''
+let offRemoveProgress: (() => void) | null = null
+/** 一批删除对应一个 id，进度事件靠它认领，避免两次删除的 count 串台 */
+function nextRemoveBatch(): string {
+  return `rm-${Date.now()}-${++removeSeq}`
+}
+/** 乐观移除：确认后立刻把目标行从列表摘掉，用户马上看到「在删了」 */
+function optimisticRemove(side: 'local' | 'remote', paths: Set<string>): void {
+  if (side === 'local') {
+    localEntries.value = localEntries.value.filter((e) => !paths.has(e.path))
+    clearSelection('local')
+  } else {
+    remoteEntries.value = remoteEntries.value.filter((e) => !paths.has(e.path))
+    clearSelection('remote')
+  }
+}
+
+/* ---------------- 列表排序 ----------------
+ * 数据本来就是一次 list 全量读进内存的，没有分页 —— 前端排即可，零延迟、不多发请求。
+ * 两栏各自记排序状态，切目录时保留；key 为空表示按服务器返回的原顺序（通常是名字）。
+ */
+type SortKey = 'name' | 'mode' | 'owner' | 'size' | 'time'
+type SortDir = 'asc' | 'desc'
+interface SortState {
+  key: SortKey | ''
+  dir: SortDir
+}
+const localSort = reactive<SortState>({ key: '', dir: 'asc' })
+const remoteSort = reactive<SortState>({ key: '', dir: 'asc' })
+
+/** 点同一列：升序 → 降序 → 取消；换列则从头升序 */
+function toggleSort(state: SortState, key: SortKey): void {
+  if (state.key !== key) {
+    state.key = key
+    state.dir = 'asc'
+  } else if (state.dir === 'asc') {
+    state.dir = 'desc'
+  } else {
+    state.key = ''
+    state.dir = 'asc'
+  }
+}
+
+/** 当前列高亮 + 箭头；点过的列显示方向，没点的列只在悬停时给个淡箭头提示可点 */
+function sortClass(state: SortState, key: SortKey): string {
+  if (state.key !== key) return ''
+  return state.dir === 'asc' ? 'sorted asc' : 'sorted desc'
+}
+
+function sortArrow(state: SortState, key: SortKey): string {
+  return state.key === key ? (state.dir === 'asc' ? '↑' : '↓') : ''
+}
+
+/** 目录恒定置顶（文件管理器惯例），目录之间/文件之间才按所选列比 */
+function sortEntries(entries: FileEntry[], state: SortState): FileEntry[] {
+  if (!state.key) return entries
+  const dir = state.dir === 'asc' ? 1 : -1
+  const key = state.key
+  return [...entries].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
+    let cmp = 0
+    switch (key) {
+      case 'name':
+        // numeric: 让 file2 排在 file10 前面；中文按拼音
+        cmp = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+        break
+      case 'size':
+        cmp = a.size - b.size
+        break
+      case 'time':
+        cmp = a.mtime - b.mtime
+        break
+      case 'mode':
+        cmp = (a.modeText || '').localeCompare(b.modeText || '')
+        break
+      case 'owner':
+        cmp = `${a.owner || ''}:${a.group || ''}`.localeCompare(`${b.owner || ''}:${b.group || ''}`)
+        break
+    }
+    return cmp * dir
+  })
+}
+
+const sortedLocalEntries = computed(() => sortEntries(localEntries.value, localSort))
+const sortedRemoteEntries = computed(() => sortEntries(remoteEntries.value, remoteSort))
 
 /** 远程 $HOME，用于「跳转 → 主目录」，连接后才知道 */
 const remoteHome = ref('')
@@ -289,6 +396,100 @@ function openAnything(side: 'local' | 'remote', entry: FileEntry) {
 /** 键盘快捷键作用于哪一栏：跟着最后一次点击/右键走 */
 const focusSide = ref<'local' | 'remote'>('remote')
 
+/* ---------------- 多选 ----------------
+ * Ctrl/⌘+点击 切换单项，Shift+点击 选连续区间，普通点击只选一个；
+ * Ctrl+A 全选当前焦点栏。选中集合按 path 存，锚点仍是 localSelected/remoteSelected。
+ */
+function pathsOf(side: 'local' | 'remote'): Set<string> {
+  return side === 'local' ? localSelectedPaths.value : remoteSelectedPaths.value
+}
+
+/** 当前栏的可见顺序（排序后的），Shift 连选按这个顺序取区间 */
+function visibleEntries(side: 'local' | 'remote'): FileEntry[] {
+  return side === 'local' ? sortedLocalEntries.value : sortedRemoteEntries.value
+}
+
+function clearSelection(side: 'local' | 'remote'): void {
+  pathsOf(side).clear()
+  if (side === 'local') localSelected.value = null
+  else remoteSelected.value = null
+}
+
+/** 集合空时退回锚点——保证现有单选操作（打开/重命名等）行为不变 */
+function selectedEntries(side: 'local' | 'remote'): FileEntry[] {
+  const set = pathsOf(side)
+  if (set.size === 0) {
+    const one = side === 'local' ? localSelected.value : remoteSelected.value
+    return one ? [one] : []
+  }
+  return visibleEntries(side).filter((e) => set.has(e.path))
+}
+
+function isSelected(side: 'local' | 'remote', path: string): boolean {
+  return pathsOf(side).has(path)
+}
+
+/** 行点击：普通点击只选一个；Ctrl/⌘ 切换；Shift 连选到锚点 */
+function onRowClick(event: MouseEvent, side: 'local' | 'remote', entry: FileEntry): void {
+  focusSide.value = side
+  const set = pathsOf(side)
+  const anchor = side === 'local' ? localSelected.value : remoteSelected.value
+
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey) {
+    // 切换单项：已在集合里就移除，否则加入
+    if (set.has(entry.path)) set.delete(entry.path)
+    else set.add(entry.path)
+    // 移除后锚点可能不在集合里了，退回剩余的第一项；空了就清锚点
+    if (!set.size) {
+      if (side === 'local') localSelected.value = null
+      else remoteSelected.value = null
+    } else if (!set.has(anchor?.path ?? '')) {
+      const first = visibleEntries(side).find((e) => set.has(e.path)) ?? null
+      if (side === 'local') localSelected.value = first
+      else remoteSelected.value = first
+    }
+    return
+  }
+
+  if (event.shiftKey && anchor) {
+    const list = visibleEntries(side)
+    const a = list.findIndex((e) => e.path === anchor.path)
+    const b = list.findIndex((e) => e.path === entry.path)
+    if (a >= 0 && b >= 0) {
+      set.clear()
+      for (let i = Math.min(a, b); i <= Math.max(a, b); i++) set.add(list[i].path)
+      return
+    }
+  }
+
+  // 普通点击：只选这一个
+  set.clear()
+  set.add(entry.path)
+  if (side === 'local') localSelected.value = entry
+  else remoteSelected.value = entry
+}
+
+/** 右键：点在已选中项上就保留多选（便于整体操作），否则只选它 */
+function onRowContext(event: MouseEvent, side: 'local' | 'remote', entry: FileEntry): void {
+  if (!isSelected(side, entry.path)) {
+    const set = pathsOf(side)
+    set.clear()
+    set.add(entry.path)
+    if (side === 'local') localSelected.value = entry
+    else remoteSelected.value = entry
+  }
+  openCtx(event, side, entry)
+}
+
+/** Ctrl+A：全选当前焦点栏的可见项，并阻止浏览器把界面文字一起选中 */
+function selectAll(side: 'local' | 'remote'): void {
+  const set = pathsOf(side)
+  set.clear()
+  const list = visibleEntries(side)
+  for (const e of list) set.add(e.path)
+  // 锚点留在原处即可（单操作仍指向它），集合已覆盖全部行
+}
+
 /* ---------------- 右键菜单 ---------------- */
 interface CtxState {
   visible: boolean
@@ -306,11 +507,14 @@ const SEP: MenuItem = { key: 'sep' }
 function openCtx(event: MouseEvent, side: 'local' | 'remote', entry: FileEntry | null) {
   event.preventDefault()
   event.stopPropagation()
-  // 右键的同时选中它，否则菜单操作的很可能是上一次选中的另一个文件
+  // 右键的同时选中它，否则菜单操作的很可能是上一次选中的另一个文件。
+  // 空白处右键（entry=null）清空多选；点在已选中项上（onRowContext 过来的）保留集合
   if (side === 'local') {
+    if (!entry) localSelectedPaths.value.clear()
     localSelected.value = entry
     focusSide.value = 'local'
   } else {
+    if (!entry) remoteSelectedPaths.value.clear()
     remoteSelected.value = entry
     focusSide.value = 'remote'
   }
@@ -444,8 +648,73 @@ const propDialog = ref({
   entry: null as FileEntry | null
 })
 
+/** 属性面板里目录大小的异步统计：结果按路径缓存，刷新目录时清空 */
+const dirSizeCache = new Map<string, number>()
+const dirSizeState = ref<{ path: string; loading: boolean; bytes: number | null; error: string }>({
+  path: '',
+  loading: false,
+  bytes: null,
+  error: ''
+})
+
+/** 远程路径包成 shell 单引号串（把内部的单引号转义掉），空格/特殊字符都安全 */
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * 异步统计远程目录大小，不阻塞属性对话框。
+ * du -s 算磁盘占用（含稀疏文件/块对齐），比 du -sb 的表观大小更贴合「占多少空间」；
+ * -B1 让输出统一是字节数，前端用 formatSize 格式化，跟文件大小列一致。
+ * 权限不足的子目录 du 会往 stderr 报错，吞掉即可——算到多少算多少。
+ */
+async function loadDirSize(side: 'local' | 'remote', entry: FileEntry): Promise<void> {
+  const token = entry.path
+  const cached = dirSizeCache.get(token)
+  if (cached !== undefined) {
+    dirSizeState.value = { path: token, loading: false, bytes: cached, error: '' }
+    return
+  }
+  dirSizeState.value = { path: token, loading: true, bytes: null, error: '' }
+  try {
+    // 远程用 du -s -B1 算磁盘占用；本地是 Windows 没有 du，走主进程 Node 递归累加 stat.size
+    const bytes =
+      side === 'remote'
+        ? await remoteDirBytes(entry.path)
+        : await window.api.local.dirSize(entry.path)
+    // 对话框可能已经切到别的条目了，旧结果直接丢掉
+    if (dirSizeState.value.path !== token) return
+    if (Number.isFinite(bytes) && bytes >= 0) {
+      dirSizeCache.set(token, bytes)
+      dirSizeState.value = { path: token, loading: false, bytes, error: '' }
+    } else {
+      dirSizeState.value = { path: token, loading: false, bytes: null, error: '统计失败' }
+    }
+  } catch {
+    if (dirSizeState.value.path === token) {
+      dirSizeState.value = { path: token, loading: false, bytes: null, error: '统计失败' }
+    }
+  }
+}
+
+/** 远程目录磁盘占用（du -s -B1），输出统一是字节数；权限报错吞掉，算到多少算多少 */
+async function remoteDirBytes(dirPath: string): Promise<number> {
+  const res = await window.api.ssh.exec(
+    props.tab.sessionId,
+    `du -s -B1 -- ${shellQuote(dirPath)} 2>/dev/null`
+  )
+  const first = (res.stdout || '').trim().split(/\s+/)[0]
+  return res.code === 0 && first ? Number(first) : NaN
+}
+
 function openProperties(side: 'local' | 'remote', entry: FileEntry) {
   propDialog.value = { visible: true, side, entry }
+  // 目录异步统计（本地 + 远程都做）；文件保持原样，大小已经在 FileEntry 里
+  if (entry.isDir) {
+    void loadDirSize(side, entry)
+  } else {
+    dirSizeState.value = { path: '', loading: false, bytes: null, error: '' }
+  }
 }
 
 /** 权限弹窗：只对远程路径（chmod / chown 只能跑在服务器上） */
@@ -567,18 +836,19 @@ function sameDir(a: string, b: string, side: 'local' | 'remote'): boolean {
 
 function copySelection(mode: 'copy' | 'cut') {
   const side = focusSide.value
-  const current = side === 'local' ? localSelected.value : remoteSelected.value
-  if (!current) {
-    ElMessage.info('先选中一个文件或目录')
+  const picked = selectedEntries(side)
+  if (!picked.length) {
+    ElMessage.info('先选中文件或目录')
     return
   }
   store.setClipboard({
     side,
     mode,
     sourceDir: side === 'local' ? localPath.value : remotePath.value,
-    entries: [{ path: current.path, name: current.name, isDir: current.isDir }]
+    entries: picked.map((e) => ({ path: e.path, name: e.name, isDir: e.isDir }))
   })
-  ElMessage.success(`${mode === 'cut' ? '已剪切' : '已复制'} ${current.name}`)
+  const verb = mode === 'cut' ? '已剪切' : '已复制'
+  ElMessage.success(picked.length === 1 ? `${verb} ${picked[0].name}` : `${verb} ${picked.length} 项`)
 }
 
 /** 目录下载到本地时，根目录名同样要按 Windows 规则清洗，否则 create 直接失败 */
@@ -867,7 +1137,9 @@ async function loadLocal(target = localPath.value) {
   try {
     localEntries.value = await window.api.local.list(target)
     localPath.value = target
-    localSelected.value = null
+    clearSelection('local')
+    // 目录内容可能变了，之前统计过的大小作废（和远程刷新同口径）
+    dirSizeCache.clear()
   } catch (err) {
     ElMessage.error('本地目录读取失败：' + cleanError(err))
   } finally {
@@ -880,7 +1152,9 @@ async function loadRemote(target = remotePath.value) {
   try {
     remoteEntries.value = await window.api.sftp.list(props.tab.sessionId, target)
     remotePath.value = target
-    remoteSelected.value = null
+    clearSelection('remote')
+    // 目录内容可能变了，之前统计过的大小作废
+    dirSizeCache.clear()
   } catch (err) {
     ElMessage.error('远程目录读取失败：' + cleanError(err))
   } finally {
@@ -947,19 +1221,44 @@ async function makeLocalDir() {
 }
 
 async function deleteLocal() {
-  if (!localSelected.value) return
-  const target = localSelected.value
+  if (deletingLocal.value) return
+  const targets = selectedEntries('local')
+  if (!targets.length) return
+  const noun = targets.length === 1 ? `「${targets[0].name}」` : `选中的 ${targets.length} 项`
   try {
     await ElMessageBox.confirm(
-      `将「${target.name}」移到系统回收站？`,
+      `将${noun}移到系统回收站？`,
       '删除本地文件',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
     )
-    await window.api.local.remove(target.path)
-    await loadLocal()
-    ElMessage.success('已移入回收站')
   } catch (err) {
     if (err !== 'cancel' && err !== 'close') ElMessage.error(cleanError(err))
+    return
+  }
+
+  // 确认后立刻从列表摘掉 + 挂进度条，界面不再「毫无反应」
+  const paths = new Set(targets.map((t) => t.path))
+  optimisticRemove('local', paths)
+  deletingLocal.value = { label: noun, count: 0 }
+  try {
+    let failed = 0
+    for (const t of targets) {
+      try {
+        await window.api.local.remove(t.path)
+        deletingLocal.value!.count++
+      } catch {
+        failed++
+      }
+    }
+    if (failed) {
+      // 有失败就整批回滚：重新拉列表，被占用/权限不足的文件会原样回来
+      await loadLocal()
+      ElMessage.warning(`已删除 ${targets.length - failed} 项，${failed} 项失败`)
+    } else {
+      ElMessage.success(targets.length === 1 ? '已移入回收站' : `已将 ${targets.length} 项移入回收站`)
+    }
+  } finally {
+    deletingLocal.value = null
   }
 }
 
@@ -1293,21 +1592,46 @@ async function makeRemoteDir() {
 }
 
 async function deleteRemote() {
-  if (!remoteSelected.value) return
-  const target = remoteSelected.value
+  if (deletingRemote.value) return
+  const targets = selectedEntries('remote')
+  if (!targets.length) return
+  const hasDir = targets.some((t) => t.isDir)
+  const noun = targets.length === 1 ? `「${targets[0].name}」` : `选中的 ${targets.length} 项`
   try {
     await ElMessageBox.confirm(
-      target.isDir
-        ? `将递归删除远程目录「${target.name}」及其全部内容，此操作不可恢复。`
-        : `确定删除远程文件「${target.name}」？`,
+      targets.length === 1
+        ? targets[0].isDir
+          ? `将递归删除远程目录「${targets[0].name}」及其全部内容，此操作不可恢复。`
+          : `确定删除远程文件「${targets[0].name}」？`
+        : `将递归删除${noun}（含其中的目录及全部内容），此操作不可恢复。`,
       '删除远程文件',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
     )
-    await window.api.sftp.remove(props.tab.sessionId, target.path, target.isDir)
-    await loadRemote()
-    ElMessage.success('已删除')
   } catch (err) {
     if (err !== 'cancel' && err !== 'close') ElMessage.error(cleanError(err))
+    return
+  }
+
+  // 确认后立刻摘掉目标行；整批共用一个 batchId，递归进度累加到同一个进度条
+  const paths = new Set(targets.map((t) => t.path))
+  optimisticRemove('remote', paths)
+  activeRemoveBatch = nextRemoveBatch()
+  deletingRemote.value = { label: noun, count: 0 }
+  try {
+    let failed = 0
+    for (const t of targets) {
+      try {
+        await window.api.sftp.remove(props.tab.sessionId, t.path, t.isDir, activeRemoveBatch)
+      } catch {
+        failed++
+      }
+    }
+    await loadRemote()
+    if (failed) ElMessage.warning(`已删除 ${targets.length - failed} 项，${failed} 项失败`)
+    else ElMessage.success(hasDir && targets.length > 1 ? `已删除 ${targets.length} 项` : '已删除')
+  } finally {
+    activeRemoveBatch = ''
+    deletingRemote.value = null
   }
 }
 
@@ -1514,12 +1838,13 @@ function onKey(event: KeyboardEvent) {
   const side = focusSide.value
   const current = side === 'local' ? localSelected.value : remoteSelected.value
 
-  // 复制/剪切/粘贴：只在没按 Shift/Alt 时接管，避免和终端里的 Ctrl+Shift+C 抢
+  // 复制/剪切/粘贴/全选：只在没按 Shift/Alt 时接管，避免和终端里的 Ctrl+Shift+C 抢
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey) {
     const key = event.key.toLowerCase()
-    if (key === 'c' || key === 'x' || key === 'v') {
+    if (key === 'c' || key === 'x' || key === 'v' || key === 'a') {
       event.preventDefault()
       if (key === 'v') void doPaste(side)
+      else if (key === 'a') selectAll(side)
       else copySelection(key === 'c' ? 'copy' : 'cut')
       return
     }
@@ -1530,14 +1855,17 @@ function onKey(event: KeyboardEvent) {
     void (side === 'local' ? loadLocal() : loadRemote())
     return
   }
+  // Delete 走多选集合（集合空时 selectedEntries 会退回锚点）；F2 是单操作，仍用锚点
+  if (event.key === 'Delete') {
+    if (!selectedEntries(side).length) return
+    event.preventDefault()
+    void (side === 'local' ? deleteLocal() : deleteRemote())
+    return
+  }
   if (!current) return
-
   if (event.key === 'F2') {
     event.preventDefault()
     void (side === 'local' ? renameLocal() : renameRemote())
-  } else if (event.key === 'Delete') {
-    event.preventDefault()
-    void (side === 'local' ? deleteLocal() : deleteRemote())
   }
 }
 
@@ -1545,12 +1873,19 @@ onMounted(async () => {
   void loadPlaces()
   await initPaths()
   window.addEventListener('keydown', onKey)
+  // 远程递归删除的逐项进度：只认当前这一批，避免上一次删除的迟到事件串进来
+  offRemoveProgress = window.api.sftp.onRemoveProgress(({ batchId, count }) => {
+    if (batchId === activeRemoveBatch && deletingRemote.value) {
+      deletingRemote.value.count += count
+    }
+  })
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   window.clearTimeout(bytesTimer)
   window.clearInterval(logTimer)
+  offRemoveProgress?.()
 })
 </script>
 
@@ -1606,20 +1941,31 @@ onBeforeUnmount(() => {
         </header>
 
         <div class="list">
+          <div v-if="deletingLocal" class="delete-bar">
+            <el-icon class="is-loading"><Loading /></el-icon>
+            <span class="db-text">正在删除 {{ deletingLocal.label }}…</span>
+            <span class="db-count">{{ deletingLocal.count }} 项</span>
+          </div>
           <div class="list-head">
-            <span class="col-name">名称</span>
-            <span class="col-size">大小</span>
-            <span class="col-time">修改时间</span>
+            <span class="col-name sortable" :class="sortClass(localSort, 'name')" @click="toggleSort(localSort, 'name')">
+              名称<span class="sort-arrow">{{ sortArrow(localSort, 'name') }}</span>
+            </span>
+            <span class="col-size sortable" :class="sortClass(localSort, 'size')" @click="toggleSort(localSort, 'size')">
+              大小<span class="sort-arrow">{{ sortArrow(localSort, 'size') }}</span>
+            </span>
+            <span class="col-time sortable" :class="sortClass(localSort, 'time')" @click="toggleSort(localSort, 'time')">
+              修改时间<span class="sort-arrow">{{ sortArrow(localSort, 'time') }}</span>
+            </span>
           </div>
           <div class="rows" @contextmenu="openCtx($event, 'local', null)">
             <div
-              v-for="entry in localEntries"
+              v-for="entry in sortedLocalEntries"
               :key="entry.path"
               class="row"
-              :class="{ selected: localSelected?.path === entry.path, cutting: isCutSource(entry.path) }"
-              @click="localSelected = entry, focusSide = 'local'"
+              :class="{ selected: isSelected('local', entry.path), cutting: isCutSource(entry.path) }"
+              @click="onRowClick($event, 'local', entry)"
               @dblclick="openLocal(entry)"
-              @contextmenu="openCtx($event, 'local', entry)"
+              @contextmenu="onRowContext($event, 'local', entry)"
             >
               <span class="col-name">
                 <FileTypeIcon :name="entry.name" :is-dir="entry.isDir" />
@@ -1707,22 +2053,37 @@ onBeforeUnmount(() => {
         </header>
 
         <div class="list remote">
+          <div v-if="deletingRemote" class="delete-bar">
+            <el-icon class="is-loading"><Loading /></el-icon>
+            <span class="db-text">正在删除 {{ deletingRemote.label }}…</span>
+            <span class="db-count">{{ deletingRemote.count }} 项</span>
+          </div>
           <div class="list-head">
-            <span class="col-name">名称</span>
-            <span class="col-mode">权限</span>
-            <span class="col-owner">用户 / 组</span>
-            <span class="col-size">大小</span>
-            <span class="col-time">修改时间</span>
+            <span class="col-name sortable" :class="sortClass(remoteSort, 'name')" @click="toggleSort(remoteSort, 'name')">
+              名称<span class="sort-arrow">{{ sortArrow(remoteSort, 'name') }}</span>
+            </span>
+            <span class="col-mode sortable" :class="sortClass(remoteSort, 'mode')" @click="toggleSort(remoteSort, 'mode')">
+              权限<span class="sort-arrow">{{ sortArrow(remoteSort, 'mode') }}</span>
+            </span>
+            <span class="col-owner sortable" :class="sortClass(remoteSort, 'owner')" @click="toggleSort(remoteSort, 'owner')">
+              用户 / 组<span class="sort-arrow">{{ sortArrow(remoteSort, 'owner') }}</span>
+            </span>
+            <span class="col-size sortable" :class="sortClass(remoteSort, 'size')" @click="toggleSort(remoteSort, 'size')">
+              大小<span class="sort-arrow">{{ sortArrow(remoteSort, 'size') }}</span>
+            </span>
+            <span class="col-time sortable" :class="sortClass(remoteSort, 'time')" @click="toggleSort(remoteSort, 'time')">
+              修改时间<span class="sort-arrow">{{ sortArrow(remoteSort, 'time') }}</span>
+            </span>
           </div>
           <div class="rows" @contextmenu="openCtx($event, 'remote', null)">
             <div
-              v-for="entry in remoteEntries"
+              v-for="entry in sortedRemoteEntries"
               :key="entry.path"
               class="row"
-              :class="{ selected: remoteSelected?.path === entry.path, cutting: isCutSource(entry.path) }"
-              @click="remoteSelected = entry, focusSide = 'remote'"
+              :class="{ selected: isSelected('remote', entry.path), cutting: isCutSource(entry.path) }"
+              @click="onRowClick($event, 'remote', entry)"
               @dblclick="openRemote(entry)"
-              @contextmenu="openCtx($event, 'remote', entry)"
+              @contextmenu="onRowContext($event, 'remote', entry)"
             >
               <span class="col-name">
                 <FileTypeIcon :name="entry.name" :is-dir="entry.isDir" />
@@ -2106,7 +2467,17 @@ onBeforeUnmount(() => {
         </div>
         <div class="prop-row">
           <span class="prop-k">大小</span>
-          <span class="prop-v mono">{{ propSize(propDialog.entry) }}</span>
+          <span class="prop-v mono">
+            <template v-if="!propDialog.entry.isDir">{{ propSize(propDialog.entry) }}</template>
+            <template v-else-if="dirSizeState.path === propDialog.entry.path">
+              <el-icon v-if="dirSizeState.loading" class="is-loading prop-spin"><Loading /></el-icon>
+              <span v-else-if="dirSizeState.bytes !== null">
+                {{ formatSize(dirSizeState.bytes, false) }}（{{ dirSizeState.bytes.toLocaleString() }} 字节）
+              </span>
+              <span v-else-if="dirSizeState.error" class="prop-dim">{{ dirSizeState.error }}</span>
+            </template>
+            <span v-else>{{ propSize(propDialog.entry) }}</span>
+          </span>
         </div>
         <div class="prop-row">
           <span class="prop-k">修改时间</span>
@@ -2277,6 +2648,37 @@ onBeforeUnmount(() => {
   min-height: 0;
 }
 
+/* 删除进度条：确认后立即出现，递归删除期间数字滚动，结束即消失。
+   flex:none 让它不参与列表高度分配，列表区域照常占位。 */
+.delete-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+  color: var(--text-2);
+  background: var(--bg-hover, var(--bg-panel));
+  border-bottom: 1px solid var(--border-soft);
+}
+.delete-bar .el-icon {
+  font-size: 13px;
+  color: var(--accent);
+}
+.delete-bar .db-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.delete-bar .db-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-1);
+}
+
 .list-head,
 .row {
   display: grid;
@@ -2339,6 +2741,29 @@ onBeforeUnmount(() => {
   color: var(--text-3);
   border-bottom: 1px solid var(--border-soft);
   letter-spacing: 0.4px;
+}
+
+/* 表头排序：可点列给手型，悬停变正文色，当前排序列高亮 + 箭头 */
+.list-head .sortable {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.list-head .sortable:hover {
+  color: var(--text-1);
+}
+
+.list-head .sortable.sorted {
+  color: var(--accent);
+}
+
+.sort-arrow {
+  display: inline-block;
+  margin-left: 3px;
+  font-size: 11px;
+  line-height: 1;
 }
 
 .rows {
@@ -2725,6 +3150,17 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
   color: var(--text-2);
   line-height: 1.5;
+}
+
+/* 目录大小异步统计：转圈与「统计失败」都别抢正文的视觉重量 */
+.prop-spin {
+  font-size: 13px;
+  color: var(--accent);
+  vertical-align: -1px;
+}
+
+.prop-dim {
+  color: var(--text-3);
 }
 
 /* 属性面板里"当前用户不可写"跟着权限列一个色，两处说法一致 */

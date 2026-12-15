@@ -340,6 +340,15 @@ const unmounted = ref<UnmountedDisk[]>([])
 const diskLoading = ref(false)
 const diskError = ref('')
 
+/**
+ * lsblk 扫出来的块设备分两类看：
+ * - 可挂的闲置分区（含未格式化的）→ 「未挂载的磁盘」，能给挂载按钮
+ * - swap / LVM 成员 → 已经被系统占用、不能挂到目录，归到「磁盘挂载」里展示，
+ *   让人知道这块盘去哪了，但绝不给一个必然失败的挂载按钮
+ */
+const mountableDisks = computed(() => unmounted.value.filter((d) => !d.isSwap && !d.isLvmMember))
+const occupiedDisks = computed(() => unmounted.value.filter((d) => d.isSwap || d.isLvmMember))
+
 async function loadDisks(): Promise<void> {
   const sessionId = props.tab.sessionId
   if (!sessionId) return
@@ -638,7 +647,7 @@ async function doApplyNet(): Promise<void> {
 
         <!-- 磁盘挂载 -->
         <section class="block wide">
-          <h4><el-icon><Coin /></el-icon>磁盘挂载<span class="badge">{{ info.disks.length }}</span></h4>
+          <h4><el-icon><Coin /></el-icon>磁盘挂载<span class="badge">{{ info.disks.length + occupiedDisks.length }}</span></h4>
           <div class="tbl">
             <div class="tr th">
               <span class="c-mnt">挂载点</span>
@@ -673,11 +682,29 @@ async function doApplyNet(): Promise<void> {
             </div>
           </div>
 
+          <!-- 系统占用：swap / LVM 成员，df 里不会出现，但也不是「闲置可挂」，归到磁盘挂载下展示 -->
+          <div v-if="occupiedDisks.length" class="occupied">
+            <div class="um-head">
+              <span class="um-title">已被系统占用</span>
+              <span class="badge">{{ occupiedDisks.length }}</span>
+            </div>
+            <div v-for="d in occupiedDisks" :key="d.path" class="um-row">
+              <span class="um-dev mono">{{ d.path }}</span>
+              <span class="um-size mono">{{ d.size }}</span>
+              <span class="um-fs mono">{{ d.isSwap ? 'swap' : 'LVM 成员' }}</span>
+              <el-tooltip :content="d.label || d.model" :disabled="!d.label && !d.model" placement="top" :show-after="400">
+                <span class="um-note truncate">
+                  {{ d.isSwap ? '交换分区，不挂到目录' : 'LVM 物理卷，请挂载上面的逻辑卷 /dev/mapper/…' }}
+                </span>
+              </el-tooltip>
+            </div>
+          </div>
+
           <!-- 未挂载的磁盘：df 里根本不会出现，只能靠 lsblk 单独列 -->
           <div class="unmounted">
             <div class="um-head">
               <span class="um-title">未挂载的磁盘</span>
-              <span class="badge">{{ unmounted.length }}</span>
+              <span class="badge">{{ mountableDisks.length }}</span>
               <div class="grow" />
               <el-button text size="small" :icon="Refresh" :loading="diskLoading" @click="loadDisks">
                 重新扫描
@@ -685,25 +712,24 @@ async function doApplyNet(): Promise<void> {
             </div>
 
             <div v-if="diskError" class="um-empty err">{{ diskError }}</div>
-            <div v-else-if="diskLoading && !unmounted.length" class="um-empty">正在扫描块设备…</div>
-            <div v-else-if="!unmounted.length" class="um-empty">
+            <div v-else-if="diskLoading && !mountableDisks.length" class="um-empty">正在扫描块设备…</div>
+            <div v-else-if="!mountableDisks.length" class="um-empty">
               没有未挂载的分区（所有块设备都已挂到目录上）
             </div>
             <div v-else class="um-list">
-              <div v-for="d in unmounted" :key="d.path" class="um-row">
+              <div v-for="d in mountableDisks" :key="d.path" class="um-row">
                 <span class="um-dev mono">{{ d.path }}</span>
                 <span class="um-size mono">{{ d.size }}</span>
                 <span class="um-fs mono" :class="{ plain: !d.fstype }">
-                  {{ d.isSwap ? 'swap' : d.fstype || '未格式化' }}
+                  {{ d.fstype || '未格式化' }}
                 </span>
-                <el-tooltip :content="d.label || d.model" placement="top" :show-after="400">
+                <el-tooltip :content="d.label || d.model" :disabled="!d.label && !d.model" placement="top" :show-after="400">
                   <span class="um-note truncate">
-                  {{ d.label || d.model || (d.type === 'lvm' ? 'LVM 逻辑卷' : '—') }}
+                  {{ d.label || d.model || '—' }}
                   </span>
                 </el-tooltip>
                 <span class="um-act">
-                  <span v-if="d.isSwap" class="um-tag">swap 不能挂目录</span>
-                  <span v-else-if="!d.fstype" class="um-tag">先格式化</span>
+                  <span v-if="!d.fstype" class="um-tag">先格式化</span>
                   <el-button
                     v-else
                     text
@@ -1836,6 +1862,13 @@ async function doApplyNet(): Promise<void> {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* ---------- 已被系统占用（swap / LVM 成员） ---------- */
+.occupied {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-soft);
 }
 
 /* ---------- 未挂载的磁盘 ---------- */

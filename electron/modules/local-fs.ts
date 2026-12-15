@@ -70,6 +70,44 @@ export function listLocal(dirPath: string): FileEntry[] {
   return entries
 }
 
+/**
+ * 递归统计本地目录大小（字节）。
+ * Windows 没有 du，用 Node 递归 stat 累加文件逻辑大小。
+ * - 用 fs.promises 异步遍历：几万文件的目录也不会长时间占着主进程事件循环；
+ * - 不跟随符号链接目录（dirent.isSymbolicLink 直接跳过），否则软链指回上级会原地打转；
+ * - 权限不足的子树 / 单个 stat 失败都跳过，算到多少算多少（和远程 `du ... 2>/dev/null` 同口径）。
+ *
+ * 口径差异：这里累加的是文件逻辑大小 stat.size，远程 du -s 算的是磁盘占用（块对齐），
+ * 稀疏文件/小文件多的目录两者会有出入，属正常，界面统一按「约」显示。
+ */
+export async function dirSizeLocal(dirPath: string, depth = 0): Promise<number> {
+  if (depth > 64) return 0
+  let dirents: fs.Dirent[]
+  try {
+    dirents = await fs.promises.readdir(dirPath, { withFileTypes: true })
+  } catch {
+    // 整个子树读不到（权限/已删除/竞态），跳过
+    return 0
+  }
+  let total = 0
+  for (const dirent of dirents) {
+    // 软链不跟随：指回上级的软链会让递归无限循环
+    if (dirent.isSymbolicLink()) continue
+    const full = path.join(dirPath, dirent.name)
+    try {
+      if (dirent.isDirectory()) {
+        total += await dirSizeLocal(full, depth + 1)
+      } else if (dirent.isFile()) {
+        const stat = await fs.promises.stat(full)
+        total += stat.size
+      }
+    } catch {
+      // 单个文件 stat 失败（权限/竞态删除），跳过
+    }
+  }
+  return total
+}
+
 export function localDrives(): string[] {
   if (process.platform !== 'win32') return ['/']
   const drives: string[] = []

@@ -384,6 +384,8 @@ export interface UnmountedDisk {
   type: string
   /** 已经做过 swap 的分区：列出来但别让人往目录上挂 */
   isSwap: boolean
+  /** LVM 物理卷（FSTYPE=LVM2_member）：它本身不能直接挂，得挂里面的逻辑卷 /dev/mapper/… */
+  isLvmMember: boolean
 }
 
 export interface MountRequest {
@@ -1322,7 +1324,14 @@ export interface ThShellApi {
       mode: PasteMode
     ) => Promise<PasteResult>
     mkdir: (sessionId: string, remotePath: string) => Promise<void>
-    remove: (sessionId: string, remotePath: string, isDir: boolean) => Promise<void>
+    remove: (
+      sessionId: string,
+      remotePath: string,
+      isDir: boolean,
+      batchId?: string
+    ) => Promise<void>
+    /** 递归删除的逐项进度，batchId 对应 remove 调用时传入的批次号 */
+    onRemoveProgress: (cb: (p: { batchId: string; count: number }) => void) => () => void
     rename: (sessionId: string, oldPath: string, newPath: string) => Promise<void>
     readFile: (sessionId: string, remotePath: string) => Promise<TextFileContent>
     /**
@@ -1377,6 +1386,8 @@ export interface ThShellApi {
   local: {
     home: () => Promise<string>
     list: (dirPath: string) => Promise<FileEntry[]>
+    /** 递归统计目录大小（字节），异步遍历、软链不跟随、权限不足跳过 */
+    dirSize: (dirPath: string) => Promise<number>
     mkdir: (dirPath: string) => Promise<void>
     remove: (targetPath: string) => Promise<void>
     rename: (oldPath: string, newPath: string) => Promise<void>

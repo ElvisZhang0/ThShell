@@ -73,10 +73,14 @@ function parseLsblk(raw: string): UnmountedDisk[] {
     const type = field.TYPE ?? ''
     const fstype = field.FSTYPE ?? ''
     const mount = field.MOUNTPOINT ?? ''
-    // swap 分区的 MOUNTPOINT 是字面量 [SWAP]，不是真挂载点：要列出来，但标成不可挂
+    // swap 分区的 MOUNTPOINT 是字面量 [SWAP]，不是真挂载点
     const isSwap = fstype === 'swap' || mount === '[SWAP]'
+    // LVM 物理卷（PV）的 FSTYPE 是 LVM2_member —— 它是给 LVM 用的裸设备，不是文件系统，
+    // 直接 mount 必然报 `unknown filesystem type 'LVM2_member'`；要用的是上面的逻辑卷。
+    const isLvmMember = /^LVM2_(member|PV)$/.test(fstype)
     // loop 设备（snap / 挂载的 ISO）和 sr0 光驱不是"没挂上的盘"，列出来只会干扰
     if (!path || !/^(part|disk|lvm|crypt)$/.test(type)) continue
+    // 已挂到目录的跳过；swap 的 [SWAP] 不算真挂载点，要保留，前端分到「系统占用」那块
     if (mount && !isSwap) continue
     /**
      * 整盘只有"自己就是一个文件系统"的情况才值得挂（/dev/sdb 直接 mkfs 再用）。
@@ -92,7 +96,8 @@ function parseLsblk(raw: string): UnmountedDisk[] {
       label: field.LABEL ?? '',
       model: (field.MODEL ?? '').trim(),
       type,
-      isSwap
+      isSwap,
+      isLvmMember
     })
   }
   // 盘符多的机器（sda sdb sdc）按名字排，别一会儿 sdb 一会儿 sda1
@@ -124,6 +129,14 @@ export async function mountDisk(exec: ExecFn, req: MountRequest): Promise<Config
   const bad = badMountPoint(req.mountPoint)
   if (bad) return { ok: false, log: bad }
   if (!req.fstype) return { ok: false, log: '这块分区还没有文件系统，先格式化再挂' }
+  // LVM 物理卷不是文件系统，直接 mount 只会得到英文报错。提前拦下来并说清下一步：
+  // 要挂的是它上面的逻辑卷（/dev/mapper/...），那类设备在列表里 TYPE=lvm，可正常挂载。
+  if (/^LVM2_(member|PV)$/.test(req.fstype)) {
+    return {
+      ok: false,
+      log: '这是 LVM 物理卷，不能直接挂载。请挂载它上面的逻辑卷（通常在 /dev/mapper/ 下，可用 lsblk 查看 TYPE 为 lvm 的设备）。'
+    }
+  }
 
   const perm = await privileged(exec)
   if (!perm.ok) return { ok: false, log: perm.why }
