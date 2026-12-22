@@ -168,8 +168,16 @@ function bodyOf(text: string): LogPart[] {
  * 万一两种进程混写一个文件，按占多数的那种上色，少数派最多不上色。
  */
 export function detectLogFormat(lines: string[]): LogFormat {
-  const sample = lines.filter((l) => l && l.trim()).slice(-12)
+  // 只取最后 12 个非空行。原来 filter 整个数组再 slice(-12) 是 O(n)：
+  // 实时日志每次追加都触发这个 computed，几万行时白白全扫一遍。
+  // 从尾部倒着扫，凑够 12 个就停，语义一致但降到 O(12)。
+  const sample: string[] = []
+  for (let i = lines.length - 1; i >= 0 && sample.length < 12; i--) {
+    const l = lines[i]
+    if (l && l.trim()) sample.push(l)
+  }
   if (!sample.length) return 'plain'
+  sample.reverse()
   const vote = { nginx: 0, docker: 0, syslog: 0, logback: 0, jsonl: 0 }
   for (const raw of sample) {
     const t = raw.trim()

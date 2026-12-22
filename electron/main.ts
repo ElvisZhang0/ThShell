@@ -23,6 +23,7 @@ import { shWrap, SshManager, withPassword } from './modules/ssh-manager'
 import { InstallController, InstallCanceled, isInstallCanceled, type StreamExecFn } from './modules/install-cancel'
 import { makeDownloadReporter, settleDownloads, uploadPercent, withProgress } from './modules/download-progress'
 import { LocalShellManager } from './modules/local-shell'
+import { execLocal, execLocalFollow, execLocalStream, openLocalExec } from './modules/local-exec'
 import { clearMetricsState, collectMetrics } from './modules/metrics'
 import { clearProcState, collectProcesses, killProcess } from './modules/procs'
 import {
@@ -215,7 +216,9 @@ function endInstall(sessionId: string, ctl: InstallController): void {
 }
 /** 给安装器注入的流式执行：带当前 signal，取消时和 exec 一起掐断 */
 function streamExecFor(sessionId: string, ctl: InstallController): StreamExecFn {
-  return (command, onChunk) => ssh.execStream(sessionId, command, onChunk, ctl.signal)
+  return localShell.has(sessionId)
+    ? (command, onChunk) => execLocalStream(command, onChunk, ctl.signal)
+    : (command, onChunk) => ssh.execStream(sessionId, command, onChunk, ctl.signal)
 }
 /** SSH 会话断开时把它的日志流一并清掉（通道挂在 client 上，client 死了流也死了，但 Map 里会留尸体） */
 function clearDockerLogStreams(sessionId: string): void {
@@ -8614,21 +8617,36 @@ function createWindow(): void {
         await js(`window.__store.config.settings.theme = ${JSON.stringify(prevTheme)}`)
         await wait(400)
 
-        // 3. 本地终端不该带 SSH 的那几件套
+        // 3. 本地终端不该带 SSH 的那几件套；但要有「终端 + Docker」两页的切换条
         const paneStats = (await js(`(() => {
           const panes = [...document.querySelectorAll('.session-pane')]
             .filter((p) => p.getBoundingClientRect().width > 0)
           const pane = panes[panes.length - 1]
-          if (!pane) return { quick: -1, seg: -1, status: '' }
+          if (!pane) return { quick: -1, seg: -1, segBtns: [], status: '' }
           return {
             quick: pane.querySelectorAll('.quick-bar').length,
             seg: pane.querySelectorAll('.pane-head .seg').length,
+            segBtns: [...pane.querySelectorAll('.pane-head .seg .seg-btn')]
+              .map((b) => b.textContent.replace(/\\s+/g, ' ').trim()),
             status: (pane.querySelector('.status-text')?.textContent || '').trim()
           }
-        })()`)) as { quick: number; seg: number; status: string }
+        })()`)) as { quick: number; seg: number; segBtns: string[]; status: string }
         push('本地终端不显示快捷命令栏', paneStats.quick === 0, `找到 ${paneStats.quick} 条`)
-        push('本地终端不显示视图切换条', paneStats.seg === 0, `${paneStats.seg} 条`)
+        push('本地终端切换条只有「终端 + Docker」两页',
+          paneStats.seg === 1 && paneStats.segBtns.length === 2 &&
+            paneStats.segBtns[0].includes('终端') && paneStats.segBtns[1].includes('Docker'),
+          `${paneStats.seg} 条 / ${JSON.stringify(paneStats.segBtns)}`)
         push('状态显示「本地」', paneStats.status === '本地', paneStats.status || '空')
+
+        // 本地 Docker 通道：用本地 sessionId 调 docker:probe，走的是 local-exec 而非 SSH。
+        // 不假设机器一定装了 Docker —— 只要通道返回结构完整的探测结果（available 是布尔），
+        // 就证明 POSIX 命令在本地真的跑通了、且没有去连不存在的 SSH 会话。
+        const localProbe = await js(
+          `window.api.docker.probe(${JSON.stringify(sid)}).then(r => ({ ok: true, available: r.available, hasVersion: typeof r.version === 'string' })).catch(e => ({ ok: false, err: String(e) }))`
+        ) as { ok: boolean; available?: boolean; hasVersion?: boolean; err?: string }
+        push('本地 Docker 命令通道可用（docker:probe 走本机 shell）',
+          localProbe.ok && typeof localProbe.available === 'boolean' && localProbe.hasVersion === true,
+          localProbe.ok ? `available=${localProbe.available}` : (localProbe.err || '').slice(0, 80))
 
         // 4. 双向通：往 PTY 写一条命令，看它原样回显并执行。
         //
@@ -11156,8 +11174,48 @@ function registerIpc(): void {
   )
 
   // ---------- Docker ----------
-  // 统一绑一条 exec 出来，模块里只关心命令本身，不碰会话管理
-  const dock = (sessionId: string) => (command: string) => ssh.exec(sessionId, command)
+  /**
+   * 统一绑一条 exec 出来，模块里只关心命令本身，不碰会话管理。
+   *
+   * 本地终端的 sessionId 属于 localShell，没有 SSH 连接；按 id 分流到本机 POSIX 通道，
+   * docker 命令（export / command -v / 2>/dev/null 那一套）在两边解释方式完全一致。
+   * 判断用 localShell.has 而不是字符串前缀：SSH sessionId 由 ssh-manager 生成，
+   * 本地由 randomUUID 生成，两者不可能撞，但语义上还是显式问本地池最稳。
+   */
+  const isLocalSession = (sessionId: string) => localShell.has(sessionId)
+  const dock = (sessionId: string) => (command: string) =>
+    isLocalSession(sessionId) ? execLocal(command) : ssh.exec(sessionId, command)
+
+  /**
+   * 长连接 exec（docker logs -f）：本地/远端按 sessionId 分流。
+   * 回调形参刻意和 ssh.execFollow 一致，下面 handler 不用分两套。
+   */
+  const execFollowFor = (
+    sessionId: string,
+    command: string,
+    onData: (text: string) => void,
+    onEnd: (info: { code: number; error?: string }) => void
+  ): { stop: () => void } =>
+    isLocalSession(sessionId)
+      ? execLocalFollow(command, onData, onEnd)
+      : ssh.execFollow(sessionId, command, onData, onEnd)
+
+  /** 双向字节流 exec（镜像导入导出 / registry push）：本地/远端按 sessionId 分流 */
+  const openExecFor = (sessionId: string, command: string) =>
+    isLocalSession(sessionId) ? openLocalExec(command) : ssh.openExec(sessionId, command)
+
+  /** 单引号 shell 转义，给本地 cp 拼命令用（路径里的 ' 都不能被 shell 解释） */
+  const sq = (s: string) => `'${String(s).replace(/'/g, `'\\''`)}'`
+
+  /**
+   * 本地会话的「上传」= 在本机把归档复制到一个 POSIX 临时路径。
+   * 远端语义下 SFTP 把包送到对方 /tmp；本地就是同一台机器，用 sh 的 cp 落到 /tmp，
+   * 后续解包命令也在同一个 POSIX shell 里跑，路径两边一致。
+   */
+  const localUpload = async (from: string, to: string): Promise<void> => {
+    const r = await execLocal(`mkdir -p ${sq(path.posix.dirname(to))} && cp -f ${sq(from)} ${sq(to)}`)
+    if (r.code !== 0) throw new Error(`复制归档失败：${(r.stderr || r.stdout).trim().slice(0, 300)}`)
+  }
   register('docker:probe', (sessionId: string) => probeDocker(dock(sessionId)))
   register('docker:overview', (sessionId: string) => dockerOverview(dock(sessionId)))
   register('docker:dataroot', (sessionId: string, req: DockerDataRootRequest) =>
@@ -11187,12 +11245,19 @@ function registerIpc(): void {
       source?: DockerInstallSource,
       version?: string
     ) => {
+      const local = isLocalSession(sessionId)
+      // 本地终端没有 SFTP：内置包模式要把包传到对方 /tmp，那是远端语义。
+      // 本地安装请走联网模式（纯 shell 下载）或用系统自带的 Docker Desktop。
+      if (local && (!source || source === 'bundled')) {
+        throw new Error('本地终端安装 Docker 请选择联网模式；内置离线包仅用于远程服务器。')
+      }
       // 联网模式只下载不上传，没必要为它开 SFTP
-      const sftp = source && source !== 'bundled' ? null : await ssh.getSftp(sessionId)
+      const sftp = local || (source && source !== 'bundled') ? null : await ssh.getSftp(sessionId)
       const ctl = beginInstall(sessionId)
       try {
         return await installDocker(
-          (command) => ssh.exec(sessionId, command, ctl.signal),
+          (command) =>
+            local ? execLocal(command, ctl.signal) : ssh.exec(sessionId, command, ctl.signal),
           sftp
             ? (localPath, remotePath, transferId, onProgress) =>
                 // 同一帧进度两处用：底部「传输」面板照常落盘，同时回传安装弹窗的日志行
@@ -11262,11 +11327,35 @@ function registerIpc(): void {
   // 登记表 dockerLogStreams 定义在 SSH 区（ssh:disconnect 清理要用）。
   register('docker:logs-follow', (sessionId: string, ref: string, tail: number) => {
     const streamId = randomUUID()
-    const follow = ssh.execFollow(
+    // 刷屏容器（日志洪流）每秒能吐几十上百个 data 块。逐个发 IPC 会让渲染进程
+    // 每块都做一次「格式检测 + 全量着色 + DOM diff + 强制滚动」，直接卡死。
+    // 这里做背压：攒 100ms 或到 64KB 才发一次，把 IPC 频率压到 ~10 次/秒。
+    // 收尾必须先 flush 干净再发 logstate，否则最后一段日志会丢。
+    let buf = ''
+    let flushTimer: NodeJS.Timeout | undefined
+    let ended = false
+    const flush = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer)
+        flushTimer = undefined
+      }
+      if (!buf) return
+      const chunk = buf
+      buf = ''
+      safeSend('docker:logdata', { streamId, data: chunk })
+    }
+    const follow = execFollowFor(
       sessionId,
       dockerLogsFollowCommand(ref, tail),
-      (data) => safeSend('docker:logdata', { streamId, data }),
+      (data) => {
+        if (ended) return
+        buf += data
+        if (buf.length >= 64 * 1024) flush()
+        else if (!flushTimer) flushTimer = setTimeout(flush, 100)
+      },
       ({ code, error }) => {
+        ended = true
+        flush()
         dockerLogStreams.delete(streamId)
         safeSend('docker:logstate', {
           streamId,
@@ -11275,7 +11364,14 @@ function registerIpc(): void {
         })
       }
     )
-    dockerLogStreams.set(streamId, { sessionId, stop: follow.stop })
+    dockerLogStreams.set(streamId, {
+      sessionId,
+      stop: () => {
+        ended = true
+        flush()
+        follow.stop()
+      }
+    })
     return streamId
   })
   register('docker:logs-follow-stop', (streamId: string) => {
@@ -11301,7 +11397,6 @@ function registerIpc(): void {
     if (!reg) throw new Error('仓库源不存在，请先在「仓库」里保存')
     return reg
   }
-  const openExecFor = (sessionId: string, command: string) => ssh.openExec(sessionId, command)
   register('docker:registry-login', async (sessionId: string, registryId: string) =>
     registryLogin(openExecFor, sessionId, findRegistry(registryId))
   )
@@ -11373,7 +11468,7 @@ function registerIpc(): void {
         total,
         localPath,
         command,
-        openExec: (sid, cmd) => ssh.openExec(sid, cmd),
+        openExec: openExecFor,
         onProgress: emitProgress
       })
       return localPath
@@ -11422,7 +11517,7 @@ function registerIpc(): void {
         total,
         localPath,
         command: dockerImageLoadStreamCommand(),
-        openExec: (sid, cmd) => ssh.openExec(sid, cmd),
+        openExec: openExecFor,
         onProgress: emitProgress
       })
       return out || '镜像已导入'
@@ -11518,7 +11613,9 @@ function registerIpc(): void {
         const packed = await packComposeBundle(dock(sessionId), plan.dir, plan.estimatedBytes)
         clearInterval(heartbeat)
 
-        if (packed) {
+        // 本地会话没有 SFTP：打包好的 /tmp 归档没法走 downloadRemote，
+        // 直接退到下面那条 openExec 流式下载（本地走 openLocalExec），字节一致、只是总量未知
+        if (packed && !isLocalSession(sessionId)) {
           // 取 sftp 也可能失败（会话刚断），这时 streamStarted 还是 false，
           // catch 里会补一帧失败 —— 否则底部会留一条永远转圈的记录
           const sftp = await ssh.getSftp(sessionId)
@@ -11559,7 +11656,7 @@ function registerIpc(): void {
           total: 0,
           localPath,
           command: plan.streamCommand,
-          openExec: (sid, cmd) => ssh.openExec(sid, cmd),
+          openExec: openExecFor,
           onProgress: emitProgress
         })
         return localPath
@@ -11600,7 +11697,8 @@ function registerIpc(): void {
     async (sessionId: string, req: { localPath: string; targetDir?: string }) => {
       const localPath = String(req?.localPath || '')
       if (!localPath) throw new Error('没有选择要导入的归档')
-      const sftp = await ssh.getSftp(sessionId)
+      const local = isLocalSession(sessionId)
+      const sftp = local ? null : await ssh.getSftp(sessionId)
       const transferId = `cmpimp-${randomUUID().replace(/-/g, '')}`
       try {
         return await importComposeProject(dock(sessionId), localPath, {
@@ -11608,7 +11706,11 @@ function registerIpc(): void {
           onStep: (step, message) =>
             safeSend('docker:compose-import-step', { sessionId, step, message }),
           upload: async (from, to) => {
-            await uploadLocal(sftp, from, to, emitProgress, sessionId, transferId)
+            if (local) {
+              await localUpload(from, to)
+              return
+            }
+            await uploadLocal(sftp!, from, to, emitProgress, sessionId, transferId)
           }
         })
       } catch (err) {

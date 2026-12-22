@@ -105,12 +105,89 @@ export async function probeDocker(exec: ExecFn): Promise<DockerProbe> {
   }
 }
 
+const SIZE_UNIT: Record<string, number> = {
+  B: 1,
+  KB: 1e3,
+  MB: 1e6,
+  GB: 1e9,
+  TB: 1e12,
+  PB: 1e15
+}
+function sizeToBytes(text: string): number {
+  const m = /([\d.]+)\s*([KMGTP]?B)/i.exec(text)
+  if (!m) return 0
+  return Number(m[1]) * (SIZE_UNIT[m[2].toUpperCase()] ?? 1)
+}
+function bytesToSize(bytes: number): string {
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)}GB`
+  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)}MB`
+  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(0)}KB`
+  return `${Math.round(bytes)}B`
+}
+
+/**
+ * 镜像行的「可回收」按 prune 口径重算，不用 docker system df 的值。
+ *
+ * df 的 Images.Reclaimable 是理论值：按 SIZE 算，跟共享层无关 —— 实测本机 11 个镜像
+ * 全有容器引用、Shared Size 全是 0B，它却报 6.881GB (100%)；而 image prune -a
+ * 只删 CONTAINERS=0 的镜像，一个都删不掉，界面于是出现「统计有可回收、清理说没有」。
+ * 这里只累加 CONTAINERS=0 镜像的 UNIQUE SIZE（删它真正能释放的独占层）。
+ *
+ * 构建缓存行 docker 自己就是按 prune 口径算的，保持原值。
+ * 解析按行尾倒数取列（CONTAINERS / UNIQUE / SHARED / SIZE），跟 CREATED 的 token 数无关。
+ */
+function imageReclaimFromDfv(dfv: string): number | null {
+  const lines = dfv.split('\n')
+  const start = lines.findIndex((l) => l.startsWith('Images space usage'))
+  if (start < 0) return null
+  const end = lines.findIndex((l, i) => i > start && /usage:/.test(l))
+  let bytes = 0
+  for (const line of lines.slice(start + 1, end < 0 ? undefined : end)) {
+    const p = line.trim().split(/\s+/)
+    if (p.length < 4) continue
+    const containers = p[p.length - 1]
+    if (!/^\d+$/.test(containers) || Number(containers) !== 0) continue
+    bytes += sizeToBytes(p[p.length - 2])
+  }
+  return bytes
+}
+
+/**
+ * 卷行的「可回收」同样按 prune 口径重算：只累加「匿名 + 无容器引用」的卷。
+ *
+ * df 的 Local Volumes.Reclaimable 统计所有 LINKS=0 的卷，包含命名卷；但
+ * `docker volume prune -f`（不带 -a）只删匿名卷。本机实测：df 报 1.662GB，
+ * 其中 849MB 的 thshell-linux-node_modules、73MB 的 planning-eval_eval-pgdata
+ * 等命名卷根本不会被清 —— 点清理却只释放 597MB， again 变成「统计有、清理没有」。
+ *
+ * 不能把 prune 改成 -a 去迁就显示：命名卷里可能装着数据库，删了就找不回来。
+ * 匿名卷名是 64 位十六进制（Docker 约定），据此把命名卷排除掉。
+ * 下一节标题是「Build cache usage:」而不是「... space usage:」，所以按 /usage:/ 找结尾。
+ */
+function volumeReclaimFromDfv(dfv: string): number | null {
+  const lines = dfv.split('\n')
+  const start = lines.findIndex((l) => l.startsWith('Local Volumes space usage'))
+  if (start < 0) return null
+  const end = lines.findIndex((l, i) => i > start && /usage:/.test(l))
+  let bytes = 0
+  for (const line of lines.slice(start + 1, end < 0 ? undefined : end)) {
+    const p = line.trim().split(/\s+/)
+    if (p.length < 3) continue
+    const links = p[p.length - 2]
+    const name = p.slice(0, -2).join(' ')
+    if (links !== '0' || !/^[0-9a-f]{64}$/i.test(name)) continue
+    bytes += sizeToBytes(p[p.length - 1])
+  }
+  return bytes
+}
+
 /** 概览：docker info 全量 + docker system df（镜像/容器/卷/构建缓存的占用与可回收量） */
 export async function dockerOverview(exec: ExecFn): Promise<DockerOverview> {
   const script = [
     'export LC_ALL=C',
     "echo @@INFO@@; docker info --format '{{json .}}' 2>&1",
-    "echo @@DF@@; docker system df --format '{{json .}}' 2>&1"
+    "echo @@DF@@; docker system df --format '{{json .}}' 2>&1",
+    "echo @@DFV@@; docker system df -v 2>&1"
   ].join('; ')
 
   const { stdout } = await exec(script)
@@ -136,13 +213,32 @@ export async function dockerOverview(exec: ExecFn): Promise<DockerOverview> {
     return Number.isFinite(n) ? n : 0
   }
 
-  const df = jsonLines<Record<string, string>>(pick('DF')).map<DockerDfRow>((row) => ({
-    type: row.Type ?? '',
-    total: Number(row.TotalCount ?? 0) || 0,
-    active: Number(row.Active ?? 0) || 0,
-    size: row.Size ?? '',
-    reclaimable: row.Reclaimable ?? ''
-  }))
+  // 镜像/卷行按 prune 口径重算；df -v 拿不到时保留 docker 原值（宁可显示理论值，也别显示错的 0）
+  const dfv = pick('DFV')
+  const imageReclaim = imageReclaimFromDfv(dfv)
+  const volumeReclaim = volumeReclaimFromDfv(dfv)
+  const df = jsonLines<Record<string, string>>(pick('DF')).map<DockerDfRow>((row) => {
+    let reclaimable = row.Reclaimable ?? ''
+    const reclaimed =
+      (row.Type ?? '') === 'Images'
+        ? imageReclaim
+        : (row.Type ?? '') === 'Local Volumes'
+          ? volumeReclaim
+          : null
+    if (reclaimed !== null) {
+      const bytes = reclaimed
+      const totalBytes = sizeToBytes(row.Size ?? '')
+      const pct = totalBytes > 0 ? Math.round((bytes / totalBytes) * 100) : 0
+      reclaimable = `${bytesToSize(bytes)} (${pct}%)`
+    }
+    return {
+      type: row.Type ?? '',
+      total: Number(row.TotalCount ?? 0) || 0,
+      active: Number(row.Active ?? 0) || 0,
+      size: row.Size ?? '',
+      reclaimable
+    }
+  })
 
   return {
     info: {

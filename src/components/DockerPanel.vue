@@ -502,9 +502,16 @@ function humanSize(bytes: number): string {
   return `${Math.max(0, Math.round(bytes))} B`
 }
 
+/**
+ * 顶部 chip 只汇总「一键清理」真正会清的三类（镜像/容器/构建缓存），不含卷。
+ * 卷留给下面红色的「清理无用卷」单独负责 —— 之前把卷也算进总数，
+ * 点一键清理却 0B，用户就会觉得统计和清理对不上。
+ */
+const ONE_CLICK_TYPES = new Set(['Images', 'Containers', 'Build Cache'])
 const totalReclaimable = computed(() => {
   let bytes = 0
   for (const row of overview.value?.df ?? []) {
+    if (!ONE_CLICK_TYPES.has(row.type)) continue
     const n = parseDockerSize(row.reclaimable)
     if (n) bytes += n
   }
@@ -536,14 +543,22 @@ function composeStatus(status: string): string {
 }
 
 /**
- * 可回收量逐类拆开：总一个是「6.7 GB」，鼠标移上去要能说清这 6.7 GB 在哪儿 ——
- * 镜像占大头还是卷占大头，决定了该点哪个清理按钮。
+ * 可回收量逐类拆开：鼠标移上去能看清每类各占多少、该点哪个按钮。
+ * 卷单独标注「单独清理」，免得用户以为点一键清理也能把它清掉。
  */
 const reclaimRows = computed(() =>
   (overview.value?.df ?? [])
-    .map((row) => ({ label: dfLabel(row.type), bytes: parseDockerSize(row.reclaimable) ?? 0 }))
+    .map((row) => ({
+      label: dfLabel(row.type),
+      bytes: parseDockerSize(row.reclaimable) ?? 0,
+      separate: !ONE_CLICK_TYPES.has(row.type)
+    }))
     .filter((r) => r.bytes > 0)
-    .map((r) => ({ label: r.label, size: humanSize(r.bytes) }))
+    .map((r) => ({
+      label: r.label,
+      size: humanSize(r.bytes),
+      hint: r.separate ? '需单独清理' : ''
+    }))
 )
 
 const filteredContainers = computed(() => {
@@ -658,8 +673,15 @@ function openShell(c: DockerContainer) {
   const sid = sessionId()
   if (!sid) return
   const name = c.name.replace(/[^\w.@-]/g, '')
-  const cmd = `if docker exec ${name} sh -c 'command -v bash >/dev/null 2>&1'; then docker exec -it ${name} bash; else docker exec -it ${name} sh; fi`
-  window.api.ssh.write(sid, `${cmd}\n`)
+  const local = props.tab.kind === 'local'
+  // 远端终端是 bash：用 if 探测容器里有没有 bash，优先它（Tab 补全目录名要 readline）。
+  // 本地终端是 PowerShell，解析不了 POSIX 的 if/then/fi；容器里有没有 bash 交给容器自己
+  // 的 sh 判断——sh 一定在，让它 exec 到 bash（有则退到 sh）即可，宿主 shell 只跑一条命令。
+  const cmd = local
+    ? `docker exec -it ${name} sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'`
+    : `if docker exec ${name} sh -c 'command -v bash >/dev/null 2>&1'; then docker exec -it ${name} bash; else docker exec -it ${name} sh; fi`
+  if (local) window.api.shell.write(sid, `${cmd}\n`)
+  else window.api.ssh.write(sid, `${cmd}\n`)
   props.tab.view = 'terminal'
 }
 
@@ -757,7 +779,7 @@ function renderLogLine(
   return { html, cls: logRowLevel(line), hits: hitNo - hitBase }
 }
 
-type RenderedLogLine = { html: string; cls: string }
+type RenderedLogLine = { html: string; cls: string; seq: number }
 
 /**
  * 渲染结果手动维护而不是 computed —— 这是实时日志卡顿的根治点。
@@ -768,6 +790,8 @@ type RenderedLogLine = { html: string; cls: string }
  * 字符串和 DOM 节点都不动，Vue 的 keyed diff 只插入新增的 span。
  */
 const logMarkup = ref<RenderedLogLine[]>([])
+/** 每行一个永不复用的序号做 v-for key：丢头部时存活行的 key 不变，Vue 只删头、只插尾 */
+let logSeq = 0
 let markupNeedle = ''
 let markupHitIndex = -1
 let markupFormat: LogFormat = 'plain'
@@ -782,7 +806,7 @@ function rebuildMarkup() {
   const rows: RenderedLogLine[] = []
   for (const line of logLines.value) {
     const r = renderLogLine(line, fmt, needle, n, hi)
-    rows.push({ html: r.html, cls: r.cls })
+    rows.push({ html: r.html, cls: r.cls, seq: ++logSeq })
     n += r.hits
   }
   logMarkup.value = rows
@@ -807,7 +831,7 @@ function appendMarkup(lines: string[]) {
   const rows: RenderedLogLine[] = []
   for (const line of lines) {
     const r = renderLogLine(line, fmt, needle, n, hi)
-    rows.push({ html: r.html, cls: r.cls })
+    rows.push({ html: r.html, cls: r.cls, seq: ++logSeq })
     n += r.hits
   }
   // push 而非整体替换：让 Vue 只插入新 span
@@ -1103,11 +1127,18 @@ function setLogLines(lines: string[]) {
 function pushLogLines(lines: string[]) {
   if (!lines.length) return
   logLines.value.push(...lines)
-  // 弹窗开着几小时会攒到几万行，给个上限，超出丢最早的
+  // 弹窗开着几小时会攒到几万行，给个上限，超出丢最早的。
+  // 原来这里 slice + rebuildMarkup() 全量重建 2 万行 —— 刷屏容器每秒触发一次，
+  // 渲染进程直接被打死。改成两侧同步 splice 头部：稳定 seq 做 key，存活行的
+  // DOM 不碰，Vue 只删头插尾。搜索态命中序号会错位，退回低频的全量重建。
   if (logLines.value.length > 20000) {
-    logLines.value = logLines.value.slice(-20000)
-    // 丢头部会让每行下标错位，增量状态对不上了，退回全量重建（几小时才一次）
-    rebuildMarkup()
+    const drop = logLines.value.length - 20000
+    logLines.value.splice(0, drop)
+    if (logQuery.value.trim()) {
+      rebuildMarkup()
+    } else {
+      logMarkup.value.splice(0, drop)
+    }
   } else {
     appendMarkup(lines)
   }
@@ -1864,20 +1895,19 @@ function reload() {
         popper-class="reclaim-tip"
       >
         <template #content>
-          <div class="rt-t">「可回收」是什么</div>
-          <p class="rt-p">已经没有任何容器在用、但仍占着磁盘的数据。清理它们不影响正在运行的服务。</p>
+          <div class="rt-t">「一键可清理」是什么</div>
+          <p class="rt-p">点「一键清理」能立刻释放的空间：停止的容器、未使用的镜像、构建缓存。不影响正在运行的服务。</p>
           <ul class="rt-list">
             <li v-for="r in reclaimRows" :key="r.label">
-              <span>{{ r.label }}</span><b>{{ r.size }}</b>
+              <span>{{ r.label }}<em v-if="r.hint">{{ r.hint }}</em></span><b>{{ r.size }}</b>
             </li>
           </ul>
-          <p class="rt-p">回收方式：点下面「资源占用与可回收」里的清理按钮，或「一键清理」。</p>
           <p class="rt-p dim">
-            一键清理只含停止的容器 + 未使用镜像 + 构建缓存，<b>不含卷</b>；实际释放量可能小于显示值。
+            卷里可能有要留的数据，<b>一键清理不含卷</b>。要清卷请单独点下方红色的「清理无用卷」，且只清没有容器在用的匿名卷。
           </p>
         </template>
         <span class="chip reclaim">
-          可回收 {{ totalReclaimable }}
+          一键可清理 {{ totalReclaimable }}
           <el-icon class="hint"><QuestionFilled /></el-icon>
         </span>
       </el-tooltip>
@@ -2238,7 +2268,7 @@ function reload() {
               <el-tooltip
                 placement="top"
                 :show-after="150"
-                content="已经没有任何容器在用、可以清理掉的部分。点下方按钮回收。"
+                content="该行对应的按钮能释放的空间。镜像/容器/缓存走「一键清理」；卷走红色「清理无用卷」，且只含没有容器在用的匿名卷。"
               >
                 <span class="df-size df-help">
                   可回收<el-icon class="hint"><QuestionFilled /></el-icon>
@@ -2499,8 +2529,8 @@ function reload() {
         <!-- 每一行是一个块级 span（.lg-row）：整行底色要铺满宽度，纯文本做不到。
              行之间不再用 \n 分隔 —— 块级元素自己就换行，多写的 \n 会变成空行 -->
         <pre v-else class="log-body mono" @scroll="onLogScroll"><span
-          v-for="(line, i) in logMarkup"
-          :key="i"
+          v-for="line in logMarkup"
+          :key="line.seq"
           class="lg-row"
           :class="line.cls"
           v-html="line.html"
@@ -4287,6 +4317,16 @@ html[data-theme='light'] .pol-warn {
 .reclaim-tip .rt-list b {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+.reclaim-tip .rt-list em {
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-style: normal;
+  opacity: 0.75;
+  background: rgba(255, 255, 255, 0.16);
 }
 
 /* 重启策略那一格：说明 + 点击提示分两段，别塞进原生 title 的 \n 里 */

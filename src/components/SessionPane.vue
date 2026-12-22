@@ -65,8 +65,9 @@ const views: { key: ViewKind; label: string; icon: typeof Monitor }[] = [
 ]
 
 /**
- * 本地终端只有终端这一页：文件/监控/系统都是靠 SSH 在远端执行命令采回来的，
- * 本机没有那条通道 —— 摆一排点不动的页签比不摆更糟。
+ * 本地终端只保留「终端」这一页：文件/监控/进程/系统/服务都是靠 SSH 在远端执行命令
+ * 采回来的，本机没有那条通道 —— 摆一排点不动的页签比不摆更糟。
+ * Docker 是例外：本机命令通道（local-exec）已接通，下面的 Docker 页签对本地也开放。
  */
 const shownViews = computed(() => (isLocal.value ? views.slice(0, 1) : views))
 
@@ -74,6 +75,9 @@ const shownViews = computed(() => (isLocal.value ? views.slice(0, 1) : views))
  * 「容器」页签常驻：没装 docker 时那一页不是死页，而是一张安装引导 ——
  * 有人拿一台新机器过来，第一件事就是装引擎，不能让他先去别处找入口。
  * 探测放在面板内部做，页签本身不做门禁，省一次建连时的额外往返。
+ *
+ * 本地终端同样有这一页：探测/容器/镜像等命令走本机 POSIX shell（见 local-exec），
+ * 和远端共用同一套 docker 命令，不需要 SSH 连接。
  */
 
 /**
@@ -105,8 +109,8 @@ function spinning(kind: ViewKind): boolean {
 <template>
   <div class="session-pane">
     <div class="pane-head">
-      <!-- 本地终端只有一个视图，切换条留着只会占地方 -->
-      <div v-if="!isLocal" class="seg">
+      <!-- 本地终端有「终端 + Docker」两页，切换条要留；其余页仍只有远端才有 -->
+      <div class="seg">
         <button
           v-for="view in shownViews"
           :key="view.key"
@@ -192,8 +196,9 @@ function spinning(kind: ViewKind): boolean {
           <ProcessPanel v-show="tab.view === 'procs'" :tab="tab" />
           <SystemPanel v-show="tab.view === 'system'" :tab="tab" />
           <ServicePanel v-show="tab.view === 'services'" :tab="tab" />
-          <DockerPanel v-show="tab.view === 'docker'" :tab="tab" />
         </template>
+        <!-- Docker 本地/远端都渲染：本地命令走 local-exec，远端走 SSH -->
+        <DockerPanel v-show="tab.view === 'docker'" :tab="tab" />
       </template>
 
       <div v-else class="state-screen">
