@@ -20,6 +20,10 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    # macOS runner 常被平台直接取消（排队 15 分钟拿不到机器、runner_name 空、一个 step 都没跑）。
+    # 这种失败跟代码无关，不该把 Windows/Linux 的发版和 latest.json 一起拖死：
+    # 标记成可容忍失败，run 仍然算成功，清单照常生成，缺的 macOS 包等 runner 恢复后补发即可。
+    continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false        # 一个平台挂了别把其它平台的结果也丢掉
       matrix:
@@ -35,6 +39,7 @@ jobs:
             os: macos-15
             args: --mac --x64 --arm64
             artifact: ThShell-macos
+            optional: true
           # 在 Linux 上原生构建，不用 Docker —— 这也是唯一能产出 deb/rpm 的环境。
           #
           # 钉死 22.04 而不是 ubuntu-latest，两个原因：
@@ -151,7 +156,9 @@ jobs:
   manifest:
     name: 生成 latest.json
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    # 客户端只认 latest.json；即便某个平台的 job 挂了，也要把已有产物汇总成清单补传。
+    # 没有 always()，needs: build 一失败本 job 直接 skipped，旧版就永远查不到这一版。
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
