@@ -1548,8 +1548,9 @@ export interface ThShellApi {
     download: (asset: UpdateAsset) => Promise<{ path: string } | null>
     /** 取消正在进行的下载 */
     cancel: () => void
-    /** 启动安装包（Windows 直接拉起安装程序；其它平台打开所在目录） */
-    install: (filePath: string) => Promise<string>
+    /** 启动安装包（Windows 直接拉起安装程序；其它平台打开所在目录）。
+     *  expected 传检查更新时拿到的 sha256/size，安装前再校一次，防止包被换掉 */
+    install: (filePath: string, expected?: { sha256?: string; size?: number }) => Promise<string>
     onProgress: (cb: (p: UpdateProgress) => void) => () => void
   }
 }

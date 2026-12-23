@@ -9780,6 +9780,26 @@ function createWindow(): void {
         push('下载过程有进度上报', lastPercent > 0, `${lastPercent}%`)
         const got = file ? cryptoMod.createHash('sha256').update(fs.readFileSync(file)).digest('hex') : ''
         push('sha256 与更新源一致', got === goodSha, got.slice(0, 12))
+        const side = file ? fs.readFileSync(file + '.sha256', 'utf8') : '{}'
+        push('下载后写下校验值旁文件', JSON.parse(side).sha256 === goodSha, side.slice(0, 40))
+
+        // 5b. 安装前复校：下载完之后文件被换掉（大小分毫不差），必须在启动安装前拦住。
+        // 不然 NSIS 会弹一句英文 integrity check has failed，用户无从下手。
+        let recheckErr = ''
+        if (file) {
+          const before = fs.readFileSync(file)
+          const tampered = Buffer.from(before)
+          tampered[tampered.length - 1] ^= 0x01
+          fs.writeFileSync(file, tampered)
+          try {
+            await installUpdate(file, { sha256: goodSha, size: payload.length })
+          } catch (err) {
+            recheckErr = err instanceof Error ? err.message : String(err)
+          }
+          // 失败时坏包已被删掉，写回正确内容，别影响后面的断言
+          fs.writeFileSync(file, before)
+        }
+        push('安装前复校拦住被改动的包', recheckErr.includes('校验不通过'), recheckErr || '没有报错')
 
         // 6. 校验和对不上时必须拒绝（内网文件服务器放错版本就靠它兜底）
         const bad = await checkForUpdates(`${base}/badsha.json`)
@@ -12024,5 +12044,7 @@ function registerIpc(): void {
     return filePath ? { path: filePath } : null
   })
   ipcMain.on('update:cancel', () => cancelDownload())
-  register('update:install', (filePath: string) => installUpdate(filePath))
+  register('update:install', (filePath: string, expected?: { sha256?: string; size?: number }) =>
+    installUpdate(filePath, expected)
+  )
 }

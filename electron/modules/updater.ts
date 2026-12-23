@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { Readable } from 'node:stream'
+import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { DEFAULT_UPDATE_FEEDS, GH_MIRROR_PREFIXES } from '../types'
 import type { UpdateAsset, UpdateCheckResult, UpdateManifest, UpdateProgress } from '../types'
@@ -289,30 +289,38 @@ async function downloadOne(
     let lastBytes = 0
     let speed = 0
 
-    const source = Readable.fromWeb(res.body as never)
-    source.on('data', (chunk: Buffer) => {
-      transferred += chunk.length
-      hash.update(chunk)
-      const now = Date.now()
-      // 与传输进度条同一套节流：每 120ms 上报一次，且速度做指数平滑，读数不跳
-      if (now - lastTick >= 120 || transferred === total) {
-        const dt = (now - lastTick) / 1000
-        if (dt > 0 && lastTick) {
-          const inst = (transferred - lastBytes) / dt
-          speed = speed ? speed * 0.65 + inst * 0.35 : inst
+    // hash 和写盘必须是**同一个消费者**：以前用 source.on('data') 算哈希、
+    // 再 pipeline 写文件，等于给同一个 Readable 挂两个 data 消费者。
+    // 正常情况两者收到的是同一批 chunk，但 net.fetch 的 WHATWG 流转成 Node 流后，
+    // 一旦中途背压/换源，就可能出现「内存里算的哈希对、落盘内容错」——
+    // 大小分毫不差，直到 NSIS 弹 integrity check has failed 才发现。
+    // 用 Transform 单消费者，输出即输入，哈希与落盘不可能不一致。
+    const counting = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        transferred += chunk.length
+        hash.update(chunk)
+        const now = Date.now()
+        // 与传输进度条同一套节流：每 120ms 上报一次，且速度做指数平滑，读数不跳
+        if (now - lastTick >= 120 || transferred === total) {
+          const dt = (now - lastTick) / 1000
+          if (dt > 0 && lastTick) {
+            const inst = (transferred - lastBytes) / dt
+            speed = speed ? speed * 0.65 + inst * 0.35 : inst
+          }
+          lastTick = now
+          lastBytes = transferred
+          onProgress({
+            transferred,
+            total,
+            percent: total ? Math.min(100, Math.round((transferred / total) * 100)) : 0,
+            speed
+          })
         }
-        lastTick = now
-        lastBytes = transferred
-        onProgress({
-          transferred,
-          total,
-          percent: total ? Math.min(100, Math.round((transferred / total) * 100)) : 0,
-          speed
-        })
+        cb(null, chunk)
       }
     })
 
-    await pipeline(source, fs.createWriteStream(part))
+    await pipeline(Readable.fromWeb(res.body as never), counting, fs.createWriteStream(part))
 
     if (asset.size && transferred !== asset.size) {
       throw new Error(`文件不完整：应为 ${asset.size} 字节，实际 ${transferred} 字节`)
@@ -356,6 +364,7 @@ export async function downloadUpdate(
     for (let i = 0; i < urls.length; i += 1) {
       try {
         await downloadOne(urls[i], asset, dest, onProgress, controller)
+        writeSidecar(dest, asset)
         return dest
       } catch (err) {
         if (controller.signal.aborted) return null
@@ -376,14 +385,69 @@ export async function downloadUpdate(
   }
 }
 
+/** 下载成功后把期望值落在包旁边，重启应用也能复核，不依赖主进程内存 */
+function sidecarOf(filePath: string): string {
+  return filePath + '.sha256'
+}
+
+function writeSidecar(filePath: string, asset: UpdateAsset): void {
+  if (!asset.sha256) return
+  try {
+    fs.writeFileSync(sidecarOf(filePath), JSON.stringify({ sha256: asset.sha256, size: asset.size ?? 0 }))
+  } catch {
+    // 写不进临时目录不影响当次安装，还有传参这条路兜着
+  }
+}
+
+function readSidecar(filePath: string): { sha256?: string; size?: number } {
+  try {
+    const raw = JSON.parse(fs.readFileSync(sidecarOf(filePath), 'utf8'))
+    return typeof raw?.sha256 === 'string' ? { sha256: raw.sha256, size: raw.size } : {}
+  } catch {
+    return {}
+  }
+}
+
+/** 流式算本地文件 sha256：安装包几百 MB，不能 readFileSync 一口气读进内存 */
+function sha256File(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256')
+    const rs = fs.createReadStream(filePath)
+    rs.on('data', (chunk) => hash.update(chunk))
+    rs.on('error', reject)
+    rs.on('end', () => resolve(hash.digest('hex')))
+  })
+}
+
 /**
  * 启动安装包。返回值是给用户看的一句话（各平台能做的事不一样）：
  *   Windows 直接拉起安装程序 —— 这是唯一能"真装"的平台；
  *   macOS 打开 dmg，用户自己拖进"应用程序"；
  *   Linux 打开所在目录 —— deb/rpm 需要 sudo，AppImage 直接替换原文件也行，但那是用户自己的选择。
+ *
+ * `expected` 由界面在检查更新时拿到，随安装一起传回来；sidecar 是兜底。
  */
-export async function installUpdate(filePath: string): Promise<string> {
+export async function installUpdate(
+  filePath: string,
+  expected?: { sha256?: string; size?: number }
+): Promise<string> {
   if (!fs.existsSync(filePath)) throw new Error('安装包不见了，可能已经被清理，请重新下载')
+
+  // 下载瞬间校验过一次还不够：下载完到用户点安装之间，文件可能被安全软件改写、
+  // 被加速通道的缓存换包、或被上一次的残留顶掉。这类包大小常常分毫不差，
+  // 只有 sha256 能认出来 —— 直接交给 NSIS 会弹一句英文 "integrity check has failed"，
+  // 用户既看不懂也不知道下一步该干什么。这里把失败挡在应用内，并删掉坏包让人能重下。
+  const want = (expected?.sha256 || readSidecar(filePath).sha256 || '').toLowerCase()
+  const wantSize = expected?.size ?? readSidecar(filePath).size
+  if (want) {
+    const got = await sha256File(filePath)
+    const sizeOk = !wantSize || fs.statSync(filePath).size === wantSize
+    if (got !== want || !sizeOk) {
+      fs.rmSync(filePath, { force: true })
+      fs.rmSync(sidecarOf(filePath), { force: true })
+      throw new Error('安装包校验不通过，可能下载不完整或已被改动。请重新下载后再安装。')
+    }
+  }
 
   if (process.platform === 'win32') {
     // detached + unref：安装程序要活过本进程退出。

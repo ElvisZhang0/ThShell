@@ -140,12 +140,22 @@ export async function runInstall(): Promise<void> {
   updateState.error = ''
   // 渲染层拿不到 process.platform（关着 nodeIntegration），别为此开一条 IPC：
   // 每个平台真正要做的事，install 返回的那句话会讲清楚
-  updateState.message = '正在启动安装程序…'
+  updateState.message = '正在校验安装包…'
   try {
-    updateState.message = await window.api.update.install(updateState.filePath)
+    // 检查更新时拿到的权威 sha256 一起带过去：主进程在安装前再校一次，
+    // 坏包会被挡在应用内，而不是让用户对着 NSIS 的英文报错猜发生了什么
+    const asset = updateState.result?.asset as UpdateAsset | undefined
+    updateState.message = await window.api.update.install(
+      updateState.filePath,
+      asset ? { sha256: asset.sha256, size: asset.size } : undefined
+    )
     updateState.launched = true
   } catch (err) {
     updateState.error = cleanError(err)
+    // 校验不过的包已经没用了：清掉 filePath，按钮回到「升级到 x」，
+    // 点一下就重新下载，不会拿着同一个坏文件反复装
+    updateState.filePath = ''
+    updateState.message = ''
   } finally {
     updateState.installing = false
   }

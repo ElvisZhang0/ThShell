@@ -206,7 +206,8 @@ const api: ThShellApi = {
     check: (feed: string) => ipcRenderer.invoke('update:check', feed),
     download: (asset) => ipcRenderer.invoke('update:download', asset),
     cancel: () => ipcRenderer.send('update:cancel'),
-    install: (filePath: string) => ipcRenderer.invoke('update:install', filePath),
+    install: (filePath: string, expected?: { sha256?: string; size?: number }) =>
+      ipcRenderer.invoke('update:install', filePath, expected),
     onProgress: (cb) => subscribe<UpdateProgress>('update:progress', cb)
   },
   docker: {
